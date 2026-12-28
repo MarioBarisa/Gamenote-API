@@ -8,12 +8,14 @@
 //   /api/games/:id                       details
 //   /api/games/:id/screenshots
 //   /api/games/:id/game-series
+//   /api/games/{durations,batch} and /api/games/:id/{time-to-beat,similar,insights}
 //   /api/games/match                     migration helper
 
 const { handlePreflight, sendJson } = require('./lib/cors');
 const { authenticate } = require('./lib/auth');
 const igdb = require('./lib/igdb');
 const cache = require('./lib/cache');
+const { handleInsights } = require('./lib/insights');
 const { cover, screenshot } = require('./lib/images');
 const { toListItem, toDetails, dateFromUnix } = require('./lib/map');
 
@@ -126,6 +128,12 @@ async function handleGame(req, res, id) {
     const game = rows && rows[0];
     if (!game) return sendJson(res, { detail: 'Not found' }, 404);
     const payload = toDetails(game);
+    // The existing detail query already includes these fields. Preserve a
+    // fresher dedicated result and leave the legacy response shape intact.
+    if (Array.isArray(game.screenshots) && game.screenshots.length &&
+        game.screenshots.every(s => s?.image_id) && !cache.get(`shots:${id}`)) {
+      cache.set(`shots:${id}`, screenshotPage(game.screenshots), SHOT_TTL);
+    }
     cache.set(cacheKey, payload, DETAIL_TTL);
     return sendJson(res, payload);
   } catch (err) {
@@ -138,6 +146,13 @@ async function handleGame(req, res, id) {
 
 const SHOT_TTL = 7 * 24 * 60 * 60 * 1000;
 
+function screenshotPage(shots) {
+  return {
+    count: shots.length,
+    results: shots.map((s) => ({ id: s.id, image: screenshot(s.image_id) })),
+  };
+}
+
 async function handleScreenshots(req, res, id) {
   const cacheKey = `shots:${id}`;
   const cached = cache.get(cacheKey);
@@ -146,10 +161,7 @@ async function handleScreenshots(req, res, id) {
   try {
     const rows = await igdb.post('games', `fields screenshots.id, screenshots.image_id; where id = ${id}; limit 1;`);
     const shots = (rows && rows[0] && rows[0].screenshots) || [];
-    const payload = {
-      count: shots.length,
-      results: shots.map((s) => ({ id: s.id, image: screenshot(s.image_id) })),
-    };
+    const payload = screenshotPage(shots);
     cache.set(cacheKey, payload, SHOT_TTL);
     return sendJson(res, payload);
   } catch (err) {
@@ -282,10 +294,14 @@ module.exports = async (req, res) => {
   if (handlePreflight(req, res)) return;
   if (!authenticate(req)) return sendJson(res, { detail: 'Unauthorized' }, 401);
 
-  const [a, b, c] = pathSegments(req);
+  const segments = pathSegments(req);
+  const [a, b, c] = segments;
 
   if (a === 'health') return handleHealth(req, res);
   if (a === 'games') {
+    if (['durations', 'batch'].includes(b) || ['time-to-beat', 'similar', 'insights'].includes(c)) {
+      return handleInsights(req, res, segments);
+    }
     if (b === 'match' && !c) return handleMatch(req, res);
     if (b && c === 'screenshots') return handleScreenshots(req, res, Number(b));
     if (b && c === 'game-series') return handleSeries(req, res, Number(b));

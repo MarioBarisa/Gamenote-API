@@ -1,21 +1,24 @@
-// Simple best-effort in-memory cache (Map + TTL).
-// On Vercel this survives only while the same warm function instance
-// is alive, which is exactly what we want for our modest load.
+// Per warm instance. Separate budgets keep optional catalog reads from evicting
+// the legacy library's working set. Map iteration order provides LRU eviction.
+function createCache(limit) {
+  const store = new Map();
 
-const store = new Map();
-
-function get(key) {
-  const entry = store.get(key);
-  if (!entry) return null;
-  if (entry.expiresAt < Date.now()) {
+  function get(key) {
+    const entry = store.get(key);
+    if (!entry) return null;
     store.delete(key);
-    return null;
+    if (entry.expiresAt <= Date.now()) return null;
+    store.set(key, entry);
+    return entry.value;
   }
-  return entry.value;
+
+  function set(key, value, ttlMs) {
+    store.delete(key);
+    if (store.size >= limit) store.delete(store.keys().next().value);
+    store.set(key, { value, expiresAt: Date.now() + ttlMs });
+  }
+
+  return { get, set };
 }
 
-function set(key, value, ttlMs) {
-  store.set(key, { value, expiresAt: Date.now() + ttlMs });
-}
-
-module.exports = { get, set };
+module.exports = { ...createCache(512), createCache };

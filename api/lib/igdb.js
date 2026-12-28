@@ -1,40 +1,23 @@
-// Minimal IGDB client: OAuth token manager + POST helper.
-// - Token cached in module scope, refreshed before it expires.
-// - Every data call is an Apicalypse-format POST (NOT JSON).
-// - Simple throttle keeps us under IGDB's 4 req/s limit.
+// Shared by requests on one warm Vercel instance, not across deployments.
+const INTERVAL_MS = 350;
+const TIMEOUT_MS = 10_000;
+const pending = new Map();
+const active = new Set();
+let tokenCache;
+let refreshing;
+let nextStart = 0;
+let queue = Promise.resolve();
 
-let tokenCache = { accessToken: null, expiresAt: 0 };
-let lastCallAt = 0; // ms epoch of the last request we sent
-
-const MIN_INTERVAL_MS = 350; // ~3 req/s worst case, safely under the 4/s limit
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function failure(status) {
+  return Object.assign(new Error('Catalog request failed (' + status + ')'), { status });
 }
 
-// Space out outgoing requests so we never burst over IGDB's rate limit.
-async function throttle() {
-  const now = Date.now();
-  const wait = Math.max(0, lastCallAt + MIN_INTERVAL_MS - now);
-  if (wait > 0) await delay(wait);
-  lastCallAt = Date.now();
-}
-
-async function getAccessToken() {
+async function requestToken() {
   const { IGDB_CLIENT_ID, IGDB_CLIENT_SECRET } = process.env;
-  if (!IGDB_CLIENT_ID || !IGDB_CLIENT_SECRET) {
-    throw new Error('IGDB_CLIENT_ID / IGDB_CLIENT_SECRET not configured');
-  }
-
-  // Reuse a cached token until it is near expiry (10s buffer).
-  if (tokenCache.accessToken && tokenCache.expiresAt > Date.now() + 10_000) {
-    return tokenCache.accessToken;
-  }
-
-  await throttle();
-
+  if (!IGDB_CLIENT_ID || !IGDB_CLIENT_SECRET) throw failure(503);
   const res = await fetch('https://id.twitch.tv/oauth2/token', {
     method: 'POST',
+    signal: AbortSignal.timeout(TIMEOUT_MS),
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
       client_id: IGDB_CLIENT_ID,
@@ -42,45 +25,83 @@ async function getAccessToken() {
       grant_type: 'client_credentials',
     }),
   });
-
-  if (!res.ok) {
-    const err = new Error(`IGDB token request failed: ${res.status}`);
-    console.error('[igdb]', err.message);
-    throw err;
-  }
-
+  if (!res.ok) throw failure(res.status);
   const data = await res.json();
+  if (!data.access_token) throw failure(502);
   tokenCache = {
-    accessToken: data.access_token,
+    value: data.access_token,
     expiresAt: Date.now() + (data.expires_in || 5400) * 1000,
   };
-  return tokenCache.accessToken;
+  return tokenCache;
 }
 
-// POST {endpoint} with an Apicalypse text body. Returns parsed JSON array.
-async function post(endpoint, body) {
-  const { IGDB_CLIENT_ID } = process.env;
-  const token = await getAccessToken();
-  await throttle();
+function getToken() {
+  if (tokenCache && tokenCache.expiresAt > Date.now() + 10_000) return tokenCache;
+  if (!refreshing) refreshing = requestToken().finally(() => { refreshing = undefined; });
+  return refreshing;
+}
 
+// Serialize request starts, not response bodies. Concurrent callers used to
+// sleep until the same instant and then exceed the IGDB request rate together.
+function waitForSlot(signal) {
+  const slot = queue.then(async () => {
+    if (active.size >= 8) await Promise.race(active);
+    signal.throwIfAborted();
+    const wait = nextStart - Date.now();
+    if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+    signal.throwIfAborted();
+    nextStart = Date.now() + INTERVAL_MS;
+  });
+  queue = slot.catch(() => {});
+  return slot;
+}
+
+async function send(endpoint, body, token, signal) {
   const res = await fetch(`https://api.igdb.com/v4/${endpoint}`, {
-    method: 'POST',
+    method: 'POST', signal, body,
     headers: {
-      'Client-ID': IGDB_CLIENT_ID,
-      Authorization: `Bearer ${token}`,
+      'Client-ID': process.env.IGDB_CLIENT_ID,
+      Authorization: `Bearer ${token.value}`,
       'Content-Type': 'text/plain',
       Accept: 'application/json',
     },
-    body,
   });
-
   if (!res.ok) {
-    const err = new Error(`IGDB ${endpoint} failed: ${res.status} ${res.statusText}`);
-    console.error('[igdb]', err.message);
-    throw err;
+    await res.body?.cancel();
+    throw failure(res.status);
   }
+  const rows = await res.json();
+  if (!Array.isArray(rows)) throw failure(502);
+  return rows;
+}
 
-  return res.json();
+async function query(endpoint, body) {
+  const signal = AbortSignal.timeout(TIMEOUT_MS);
+  for (let attempt = 0; ; attempt++) {
+    const token = await getToken();
+    await waitForSlot(signal);
+    const response = send(endpoint, body, token, signal);
+    const settled = response.catch(() => {});
+    active.add(settled);
+    try {
+      return await response;
+    } catch (error) {
+      if (error.status !== 401 || attempt !== 0) throw error;
+      // A late 401 must not invalidate another call's freshly renewed token.
+      if (tokenCache === token) tokenCache = undefined;
+    } finally {
+      active.delete(settled);
+    }
+  }
+}
+
+// Share only identical in-flight reads. Never retain failed promises.
+function post(endpoint, body) {
+  const key = endpoint + ':' + body;
+  if (!pending.has(key)) {
+    pending.set(key, query(endpoint, body).finally(() => pending.delete(key)));
+  }
+  return pending.get(key);
 }
 
 module.exports = { post };

@@ -1,18 +1,27 @@
 # Gamenote API
 
-A **drop-in replacement for the RAWG API**, backed by [IGDB](https://api.igdb.com/v4)).
-It returns the exact JSON shapes the two Gamenote clients ( or any other app ) already expect, so both apps keep
-working with **only a `BASE_URL` (and API-key) change** — no logic edits.
+Gamenote API serves the [web](https://github.com/MarioBarisa/Gamenote) and
+[mobile](https://github.com/MarioBarisa/GamenoteMobile) clients from the
+[IGDB catalog](https://api-docs.igdb.com/). It runs as a single Node.js function
+on Vercel with no npm dependencies.
 
-- Plain Vercel Node serverless functions, CommonJS, **zero npm dependencies** (native `fetch`).
-- Best-effort in-memory cache (warm function instances) keeps us far under Vercel Hobby limits.
-- Simple shared-secret auth so only your clients can call it.
+## Optional game insights
 
----
+See the [client guide](API.md) for request examples, units, cache behavior,
+missing data and the Twitch and IGDB calls behind each route.
 
-## Endpoints (all RAWG-compatible)
+| GET | Use |
+|---|---|
+| `/api/games/:id/time-to-beat` | Average main, main with extras and completionist times in seconds |
+| `/api/games/durations?ids=1942,1020` | Compare completion times for up to 25 games |
+| `/api/games/:id/similar` | Related game cards in IGDB order |
+| `/api/games/:id/insights?include=profile,media` | Engines, ratings and selected game metadata |
+| `/api/games/batch?ids=1942,1020&include=releases,multiplayer` | Platform release and co-op data for up to 25 games |
 
-Every endpoint ignores the `key` query param **and repurposes it as your API secret**.
+## Existing client routes
+
+All routes share the same authentication. Use `Authorization: Bearer <API_SECRET>`
+or the existing `key` query parameter. Configure the secret on every deployment.
 
 | Method & path | What it returns |
 |---|---|
@@ -23,7 +32,7 @@ Every endpoint ignores the `key` query param **and repurposes it as your API sec
 | `GET /api/games/:id/game-series` | `{ count, results: [{ id, name, released, background_image }] }` |
 | `GET /api/games/match?title=…&year=2015` | migration helper → best IGDB id (optional) |
 
-Ignored/mapped query params on `/api/games`:
+Filters and sorting on `/api/games`:
 
 - `ordering=-metacritic \| -released \| -added \| metacritic \| released \| added`
 - `dates=YYYY-MM-DD,YYYY-MM-DD`
@@ -39,26 +48,29 @@ Ignored/mapped query params on `/api/games`:
 
 ### 2. Environment variables
 ```
-IGDB_CLIENT_ID=
-IGDB_CLIENT_SECRET=
-API_SECRET=<openssl rand -hex 32>
+IGDB_CLIENT_ID=<your-igdb-client-id>
+IGDB_CLIENT_SECRET=<your-igdb-client-secret>
+API_SECRET=<your-api-secret>
 ```
 
 `API_SECRET` is the shared secret your clients will send as their API key.
 
 ---
 
-## Local dev & smoke test
+## Testing
+
+Run `npm run check` and `npm test` with Node.js 22 or later. These offline checks
+also run on pull requests and pushes to main. They need no credentials.
+
+For a separate live smoke test, configure the three variables above in the
+environment or an ignored local `.env` file. Then run the command below.
 
 ```bash
-export IGDB_CLIENT_ID=...
-export IGDB_CLIENT_SECRET=...
-export API_SECRET=...
-node scripts/smoke.js "The Witcher 3"
+npm run smoke -- "The Witcher 3"
 ```
 
-This hits the real IGDB API and prints the exact JSON for every endpoint so you can
-verify the contract before deploying.
+This invokes the router locally against Twitch OAuth and IGDB. The smoke test
+uses real quota and does not deploy the service.
 
 ---
 
@@ -91,8 +103,9 @@ api/
   index.js                      single catch-all router (all endpoints)
   lib/
     igdb.js                     IGDB token manager + POST helper
+    insights.js                 optional per-game and batch queries
     map.js                      IGDB object -> RAWG shape
-    cache.js                    Map + TTL
+    cache.js                    bounded LRU + TTL
     images.js                   IGDB CDN URL builders
     cors.js                     CORS + response helpers
     auth.js                     shared-secret auth
@@ -103,3 +116,17 @@ scripts/
 Routing is done inside `api/index.js` from the URL path (no reliance on Vercel's
 dynamic-route param injection). `vercel.json` points one explicit route at it:
 `^/api(/.*)?$` -> `api/index.js`.
+
+## License
+
+[PolyForm Noncommercial 1.0.0](LICENSE) covers the code. You may fork, modify, and self-host it for noncommercial use. Include the license or its URL and the required copyright notice when sharing copies.
+
+## Copyright
+
+**Brand and artwork** are excluded from the [code license](LICENSE). Mario Bariša reserves all rights to the Gamenote name, logo, Lea mascot, and original graphics. Derivative projects must use a different name and their own artwork. Third-party licenses still apply.
+
+Copyright © 2026–2027 Mario Bariša
+
+<p align="center">
+  <img src="references/lea-wishlist.webp" width="138" alt="Lea holding a pixel heart">
+</p>
