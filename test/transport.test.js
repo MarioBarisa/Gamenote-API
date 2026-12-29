@@ -76,6 +76,10 @@ test('Twitch auth, concurrent requests, IGDB errors and recovery through the rea
   status = 429;
   assert.equal((await request('games/804/insights')).status, 429);
   assert.equal(calls.length, 3);
+  assert.equal((await request('games/804/insights')).status, 429);
+  assert.equal(calls.length, 3);
+  // Respect the new shared backoff before the original recovery assertions.
+  await new Promise(resolve => setTimeout(resolve, 2300));
   status = 401;
   assert.equal((await request('games/804/insights')).status, 200);
   assert.equal(tokens.length, 2);

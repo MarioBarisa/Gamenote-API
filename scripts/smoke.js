@@ -51,7 +51,7 @@ function invoke(segs, query = {}, opts = {}) {
 
 const log = (label, obj) => {
   console.log(`\n=== ${label} ===`);
-  console.log(obj && obj.error ? `ERROR ${obj.status}: ${obj.error}` : JSON.stringify(obj));
+  console.log({ status: obj?.status, count: obj?.count, found: Boolean(obj?.id) });
 };
 
 async function main() {
@@ -70,7 +70,6 @@ async function main() {
   log('GET /api/games (search)', list.body);
   const firstGame = list.body.results && list.body.results[0];
   const gameId = firstGame && firstGame.id;
-  console.log(`\nPicked id=${gameId} for detail/screenshots/series checks`);
 
   // 3) popular/filters (no search, ordering)
   log('GET /api/games (ordering=-metacritic, page_size=3)', (await invoke(['games'], { ordering: '-metacritic', page_size: 3 })).body);
@@ -89,6 +88,8 @@ async function main() {
   // Exercise all optional queries with real IGDB fields. Some games have no estimates.
   const id = String(gameId);
   for (const [path, params] of [
+    [[id, 'overview'], {}],
+    [['metadata'], { ids: id }],
     [[id, 'similar'], {}],
     [[id, 'insights'], { include: 'profile,languages,media,stores,editions' }],
     [['batch'], { ids: id, include: 'multiplayer,releases' }],
@@ -96,11 +97,12 @@ async function main() {
     [[id, 'time-to-beat'], {}],
   ]) {
     const { status, body } = await invoke(['games', ...path], params);
-    const label = '/api/games/' + path.join('/');
+    const label = '/api/games/' + path.join('/').replace(/^\d+/, ':id');
     log(label, { status, count: body?.count, missing: body?.missing });
     if (path[1] === 'time-to-beat' && status === 404) continue;
     assert.equal(status, 200, label);
-    if (path[1] === 'insights') assert.ok(body.profile && body.media && body.editions);
+    if (path[1] === 'overview') assert.equal(body.game.id, gameId);
+    else if (path[1] === 'insights') assert.ok(body.profile && body.media && body.editions);
     else if (path[1] === 'time-to-beat') assert.equal(body.id, gameId);
     else assert.ok(Array.isArray(body.results), label);
   }

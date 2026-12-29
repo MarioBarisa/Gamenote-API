@@ -1,23 +1,26 @@
 // Single catch-all Vercel function: routes /api/* internally.
-// Parses the path segments from req.url (fallback to req.query.path), so it
-// does not depend on Vercel's dynamic-route param injection.
+// Only the URL path selects a route. Query parameters cannot override it.
 //
 // Routed paths:
 //   /api/health
 //   /api/games                           list + search + filter
 //   /api/games/:id                       details
+//   /api/games/:id/overview and /api/games/metadata
 //   /api/games/:id/screenshots
 //   /api/games/:id/game-series
 //   /api/games/{durations,batch} and /api/games/:id/{time-to-beat,similar,insights}
 //   /api/games/match                     migration helper
 
-const { handlePreflight, sendJson } = require('./lib/cors');
+const { observe, mark, key } = require('./lib/request');
+const { validParams, idPattern } = require('./lib/params');
+const { handlePreflight, sendJson, fallback } = require('./lib/cors');
 const { authenticate } = require('./lib/auth');
 const igdb = require('./lib/igdb');
 const cache = require('./lib/cache');
+const { handleGame, handleScreenshots, handleMetadata } = require('./lib/details');
 const { handleInsights } = require('./lib/insights');
-const { cover, screenshot } = require('./lib/images');
-const { toListItem, toDetails, dateFromUnix } = require('./lib/map');
+const { cover } = require('./lib/images');
+const { toListItem, dateFromUnix } = require('./lib/map');
 
 function one(v) {
   return Array.isArray(v) ? v[0] : v;
@@ -26,10 +29,6 @@ function one(v) {
 // Resolve URL path segments after /api, e.g. /api/games/1942/screenshots
 // -> ['games', '1942', 'screenshots'].
 function pathSegments(req) {
-  if (req.query && req.query.path !== undefined) {
-    const p = req.query.path;
-    return (Array.isArray(p) ? p : [p]).filter(Boolean);
-  }
   const u = (req.url || '').split('?')[0];
   const segs = u.split('/').filter(Boolean);
   if (segs[0] === 'api') segs.shift();
@@ -46,7 +45,7 @@ function toUnix(dateStr) {
 const LIST_FIELDS =
   'name, cover.image_id, first_release_date, aggregated_rating, rating, ' +
   'genres.id, genres.name, screenshots.id, screenshots.image_id';
-const LIST_TTL = 2 * 60 * 60 * 1000;
+const LIST_TTL = 10 * 60000;
 
 function orderingClause(raw) {
   const desc = raw.startsWith('-');
@@ -73,6 +72,14 @@ function buildWhere(q) {
   return parts.join(' & ');
 }
 
+function validateGames(rows) {
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row?.id) || row.id < 1 || typeof row.name !== 'string' || !row.name.trim()) {
+      throw new Error('Invalid game');
+    }
+  }
+}
+
 async function handleGames(req, res) {
   const q = req.query || {};
   const search = one(q.search) || '';
@@ -81,17 +88,21 @@ async function handleGames(req, res) {
   const ordering = one(q.ordering);
   const where = buildWhere(q);
 
-  const cacheKey = `list:${search}:${page}:${pageSize}:${ordering}:${where}`;
+  const cacheKey = key('list', search, page, pageSize, ordering, where);
   const cached = cache.get(cacheKey);
-  if (cached) return sendJson(res, cached);
+  if (cached) {
+    mark({ cache: 'l1' });
+    return sendJson(res, cached);
+  }
 
   try {
-    const head = search ? `search "${search.replace(/"/g, '\\"')}"; ` : '';
+    const head = search ? `search ${JSON.stringify(search)}; ` : '';
     let body = `${head}fields ${LIST_FIELDS}; limit ${pageSize}; offset ${(page - 1) * pageSize};`;
     if (where) body += ` where ${where};`;
     if (ordering) body += ` sort ${orderingClause(ordering)};`;
 
     const rows = await igdb.post('games', body);
+    validateGames(rows);
     // IGDB's /count endpoint is gone, so report the page size as count.
     const payload = {
       count: (rows || []).length,
@@ -99,80 +110,19 @@ async function handleGames(req, res) {
       previous: null,
       results: (rows || []).map(toListItem),
     };
-    cache.set(cacheKey, payload, LIST_TTL);
+    cache.set(cacheKey, payload, LIST_TTL, 3 * LIST_TTL);
     return sendJson(res, payload);
   } catch (err) {
-    console.error('[igdb]', err);
+    const stale = cache.stale(cacheKey);
+    if (stale) return sendJson(res, stale);
+    fallback(res, err);
     return sendJson(res, { count: 0, next: null, previous: null, results: [] });
-  }
-}
-
-// ---------- details ----------
-
-const DETAIL_FIELDS =
-  'name, summary, cover.image_id, first_release_date, aggregated_rating, rating, ' +
-  'genres.id, genres.name, involved_companies.publisher, ' +
-  'involved_companies.company.id, involved_companies.company.name, ' +
-  'platforms.id, platforms.name, websites.category, websites.url, ' +
-  'age_ratings.organization, age_ratings.rating_category, ' +
-  'involved_companies.developer, screenshots.id, screenshots.image_id, artworks.image_id';
-const DETAIL_TTL = 48 * 60 * 60 * 1000;
-
-async function handleGame(req, res, id) {
-  const cacheKey = `details:${id}`;
-  const cached = cache.get(cacheKey);
-  if (cached) return sendJson(res, cached);
-
-  try {
-    const rows = await igdb.post('games', `fields ${DETAIL_FIELDS}; where id = ${id}; limit 1;`);
-    const game = rows && rows[0];
-    if (!game) return sendJson(res, { detail: 'Not found' }, 404);
-    const payload = toDetails(game);
-    // The existing detail query already includes these fields. Preserve a
-    // fresher dedicated result and leave the legacy response shape intact.
-    if (Array.isArray(game.screenshots) && game.screenshots.length &&
-        game.screenshots.every(s => s?.image_id) && !cache.get(`shots:${id}`)) {
-      cache.set(`shots:${id}`, screenshotPage(game.screenshots), SHOT_TTL);
-    }
-    cache.set(cacheKey, payload, DETAIL_TTL);
-    return sendJson(res, payload);
-  } catch (err) {
-    console.error('[igdb]', err);
-    return sendJson(res, { detail: 'Not found' }, 404);
-  }
-}
-
-// ---------- screenshots ----------
-
-const SHOT_TTL = 7 * 24 * 60 * 60 * 1000;
-
-function screenshotPage(shots) {
-  return {
-    count: shots.length,
-    results: shots.map((s) => ({ id: s.id, image: screenshot(s.image_id) })),
-  };
-}
-
-async function handleScreenshots(req, res, id) {
-  const cacheKey = `shots:${id}`;
-  const cached = cache.get(cacheKey);
-  if (cached) return sendJson(res, cached);
-
-  try {
-    const rows = await igdb.post('games', `fields screenshots.id, screenshots.image_id; where id = ${id}; limit 1;`);
-    const shots = (rows && rows[0] && rows[0].screenshots) || [];
-    const payload = screenshotPage(shots);
-    cache.set(cacheKey, payload, SHOT_TTL);
-    return sendJson(res, payload);
-  } catch (err) {
-    console.error('[igdb]', err);
-    return sendJson(res, { count: 0, results: [] });
   }
 }
 
 // ---------- series ----------
 
-const SERIES_TTL = 7 * 24 * 60 * 60 * 1000;
+const SERIES_TTL = 12 * 60 * 60 * 1000;
 const SERIES_FIELDS = 'id, name, cover.image_id, first_release_date';
 
 function byReleasedDesc(a, b) {
@@ -185,7 +135,10 @@ function byReleasedDesc(a, b) {
 async function handleSeries(req, res, id) {
   const cacheKey = `series:${id}`;
   const cached = cache.get(cacheKey);
-  if (cached) return sendJson(res, cached);
+  if (cached) {
+    mark({ cache: 'l1' });
+    return sendJson(res, cached);
+  }
 
   try {
     // Flat multi-level expansion (NO `(...)`) - parenthesized nested field lists
@@ -209,15 +162,20 @@ async function handleSeries(req, res, id) {
     // Fallback: resolve franchise/collection ids in two steps.
     if (rels.length === 0) {
       const g = await igdb.post('games', `fields franchises, collections; where id = ${id}; limit 1;`);
-      const ids = [...((g[0] || {}).franchises || []), ...((g[0] || {}).collections || [])];
-      if (ids.length) {
-        rels = await igdb.post(
-          'games',
-          `fields ${SERIES_FIELDS}; where (franchises = (${ids.join(',')}) | collections = (${ids.join(',')})) & id != ${id}; limit 50;`
-        );
+      // Collections and franchises have independent ID spaces.
+      const filters = [];
+      for (const relation of ['franchises', 'collections']) {
+        const ids = g[0]?.[relation] || [];
+        if (!ids.every(id => Number.isSafeInteger(id) && id > 0)) throw new Error('Invalid relation');
+        if (ids.length) filters.push(`${relation} = (${ids.join(',')})`);
+      }
+      if (filters.length) {
+        rels = await igdb.post('games',
+          `fields ${SERIES_FIELDS}; where (${filters.join(' | ')}) & id != ${id}; limit 50;`);
       }
     }
 
+    validateGames(rels);
     const payload = {
       count: rels.length,
       results: rels
@@ -229,10 +187,12 @@ async function handleSeries(req, res, id) {
         }))
         .sort(byReleasedDesc),
     };
-    cache.set(cacheKey, payload, SERIES_TTL);
+    cache.set(cacheKey, payload, SERIES_TTL, SERIES_TTL * 2);
     return sendJson(res, payload);
   } catch (err) {
-    console.error('[igdb]', err);
+    const stale = cache.stale(cacheKey);
+    if (stale) return sendJson(res, stale);
+    fallback(res, err);
     return sendJson(res, { count: 0, results: [] });
   }
 }
@@ -242,7 +202,7 @@ async function handleSeries(req, res, id) {
 const MATCH_FIELDS = 'name, first_release_date, aggregated_rating, rating';
 
 function normalize(s) {
-  return String(s || '').toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim();
+  return String(s || '').toLowerCase().normalize('NFC').replace(/[^\p{L}\p{M}\p{N} ]/gu, '').replace(/\s+/g, ' ').trim();
 }
 
 async function handleMatch(req, res) {
@@ -251,8 +211,15 @@ async function handleMatch(req, res) {
   const year = one(q.year);
   if (!title) return sendJson(res, { detail: 'title query param required' }, 400);
 
+  const cacheKey = key('match-v2', title, year);
+  const cached = cache.get(cacheKey);
+  if (cached) {
+    mark({ cache: 'l1' });
+    return sendJson(res, cached);
+  }
   try {
-    const rows = await igdb.post('games', `search "${String(title).replace(/"/g, '\\"')}"; fields ${MATCH_FIELDS}; limit 20;`);
+    const rows = await igdb.post('games', `search ${JSON.stringify(title)}; fields ${MATCH_FIELDS}; limit 20;`);
+    validateGames(rows);
     const target = normalize(title);
     const scored = (rows || []).map((g) => {
       let score = 0;
@@ -276,41 +243,64 @@ async function handleMatch(req, res) {
     if (!best || best.score <= 0) {
       return sendJson(res, { id: null, name: null, released: null, score: 0 });
     }
-    return sendJson(res, {
+    const result = {
       id: best.g.id,
       name: best.g.name,
       released: best.g.first_release_date ? new Date(best.g.first_release_date * 1000).toISOString().slice(0, 10) : null,
       score: Number(best.score.toFixed(2)),
-    });
+    };
+    cache.set(cacheKey, result, 3600000, 6 * 3600000);
+    return sendJson(res, result);
   } catch (err) {
-    console.error('[igdb]', err);
+    const stale = cache.stale(cacheKey);
+    if (stale) return sendJson(res, stale);
+    fallback(res, err);
     return sendJson(res, { id: null, name: null, released: null, score: 0 });
   }
 }
 
 // ---------- router ----------
 
-module.exports = async (req, res) => {
+const listParams = ['search', 'page', 'page_size', 'ordering', 'dates', 'metacritic'];
+const groups = {
+  metadata: ['ids'], batch: ['ids', 'include'], durations: ['ids'], insights: ['include'], match: ['title', 'year'],
+};
+const sections = ['overview', 'similar', 'insights', 'time-to-beat', 'screenshots', 'game-series'];
+
+async function route(req, res) {
   if (handlePreflight(req, res)) return;
   if (!authenticate(req)) return sendJson(res, { detail: 'Unauthorized' }, 401);
-
+  const missing = () => sendJson(res, { detail: 'Not found' }, 404);
+  const invalid = () => sendJson(res, { detail: 'Invalid parameters' }, 400);
+  if (req.method !== 'GET') return sendJson(res, { detail: 'Expected GET' }, 405);
   const segments = pathSegments(req);
   const [a, b, c] = segments;
-
-  if (a === 'health') return handleHealth(req, res);
-  if (a === 'games') {
-    if (['durations', 'batch'].includes(b) || ['time-to-beat', 'similar', 'insights'].includes(c)) {
-      return handleInsights(req, res, segments);
-    }
-    if (b === 'match' && !c) return handleMatch(req, res);
-    if (b && c === 'screenshots') return handleScreenshots(req, res, Number(b));
-    if (b && c === 'game-series') return handleSeries(req, res, Number(b));
-    if (b) return handleGame(req, res, Number(b));
-    return handleGames(req, res);
+  if (segments.length > 3 || req.url?.split('?')[0].includes('//')) return missing();
+  if (a === 'health' && !b) {
+    mark({ route: '/health' });
+    if (!validParams(req, [])) return invalid();
+    return sendJson(res, { status: 'ok' });
   }
-  return sendJson(res, { detail: 'Not found' }, 404);
-};
-
-function handleHealth(req, res) {
-  return sendJson(res, { status: 'ok' });
+  if (a !== 'games') return missing();
+  if (!b) {
+    mark({ route: '/games' });
+    return validParams(req, listParams) ? handleGames(req, res) : invalid();
+  }
+  if (['match', 'durations', 'batch', 'metadata'].includes(b)) {
+    mark({ route: '/games/' + b });
+    if (c) return missing();
+    if (!validParams(req, groups[b])) return invalid();
+    if (b === 'metadata') return handleMetadata(req, res);
+    if (b === 'match') return handleMatch(req, res);
+    return handleInsights(req, res, segments);
+  }
+  if (c && !sections.includes(c)) return missing();
+  mark({ route: '/games/:id' + (c ? '/' + c : '') });
+  if (!idPattern.test(b) || !validParams(req, groups[c] || [])) return invalid();
+  if (!c || c === 'overview') return handleGame(res, Number(b), Boolean(c));
+  if (c === 'screenshots') return handleScreenshots(res, Number(b));
+  if (c === 'game-series') return handleSeries(req, res, Number(b));
+  return handleInsights(req, res, segments);
 }
+
+module.exports = (req, res) => observe(req, res, () => route(req, res));

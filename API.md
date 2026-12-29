@@ -19,12 +19,10 @@ curl -fsS -H "Authorization: Bearer $API_SECRET" \
 ```
 
 The existing `key` query parameter still works. Prefer the header to keep
-credentials out of URLs. Set `API_SECRET` on Vercel. Leaving it unset disables
-the shared-secret check for local development.
+credentials out of URLs. Set `API_SECRET` on Vercel. Without it, local development is open and Vercel requests fail closed.
 
 - **Web** uses a Netlify proxy. Allow the new paths and the `ids` and `include`
-  parameters there before enabling the features. Preserve the existing
-  parameter length limit when splitting long ID lists.
+  parameters there before enabling the features. See [rollout and measurements](OPERATIONS.md) for the 274-character exception.
 - **Mobile** can call these paths directly in the hosted catalog mode. Local
   mode has its own IGDB adapter. It does not automatically inherit API features.
 - **Both** can render the existing game page first. Load optional sections on
@@ -128,53 +126,164 @@ Duplicate IDs count toward the input limit but appear once in the response.
 `count` counts returned records. `missing` contains IDs with no record for the
 requested data. If every ID is missing, the batch still returns HTTP 200.
 
-## Network and cache behavior
+## Search, first display and import
 
-All client routes use GET. On a cache miss the server sends a POST to the
-listed [IGDB v4](https://api-docs.igdb.com/) resource. A cold or expiring
-application token requires a separate POST to `https://id.twitch.tv/oauth2/token`.
-Concurrent refreshes share one promise. An IGDB 401 triggers one renewal and
-retry. Neither client calls Twitch OAuth through these endpoints directly.
+All paths below start with `/api`. Use GET with an optional trailing slash.
+Only the query names documented for the route and the legacy `key` are accepted.
+Send each once. Both client and catalog IDs must be distinguished from account
+identifiers. Game IDs match `[1-9][0-9]{0,9}`. Titles and searches accept up
+to 250 characters without control characters. The batch limit is 25 input
+IDs including duplicates, at most 274 characters excluding URL encoding.
+Group selections are case-sensitive, comma-separated and at most 100 characters.
 
-| Client route under /api | IGDB resource | Maximum local TTL |
-|---|---|---|
-| `/health` | None, including OAuth | None |
-| `/games` | `/v4/games` | 2 hours |
-| `/games/match` | `/v4/games` | In-flight only |
-| `/games/:id` | `/v4/games` | 48 hours |
-| `/games/:id/screenshots` | `/v4/games` or cached detail screenshots | 7 days |
-| `/games/:id/game-series` | `/v4/games`, including existing fallback lookups | 7 days |
-| `/games/:id/time-to-beat`, `/games/durations` | `/v4/game_time_to_beats` | 24 hours |
-| `/games/:id/similar` | `/v4/games` | 24 hours |
-| `/games/:id/insights`, `/games/batch` | `/v4/games` | 6 hours |
+```sh
+get_catalog() {
+  curl -sS -H "Authorization: Bearer $API_SECRET" "$BASE_URL/api/$1"
+}
+get_catalog health
+get_catalog 'games?search=Example&page=1&page_size=20'
+get_catalog 'games?dates=2025-01-01,2025-12-31&ordering=-metacritic&metacritic=75,100'
+get_catalog 'games/match?title=Example&year=2025'
+get_catalog games/1942
+get_catalog games/1942/screenshots
+get_catalog games/1942/game-series
+get_catalog games/1942/overview
+get_catalog 'games/metadata?ids=1942,1020'
+get_catalog 'games/durations?ids=1942,1020'
+get_catalog 'games/batch?ids=1942,1020&include=releases,multiplayer'
+```
 
-Each warm instance limits the legacy cache to 512 entries and the optional
-cache to 1,024 entries. Eviction removes the least recently used entry.
-Cold starts and other instances can miss. IGDB starts are spaced by 350 ms,
-with at most eight active data reads per instance. Multiple instances still
-share the provider quota, so clients should back off after HTTP 429.
+- `/health` returns `{"status":"ok"}`. It checks only the process.
+- `/games` takes optional nonblank `search`, positive `page` (default 1, seven digits max),
+  `page_size` (default 20, one to three positive decimal digits, capped at 40),
+  `dates` (two comma-separated ISO calendar dates, inclusive UTC midnights),
+  `metacritic` (minimum and optional comma-separated maximum, integers 0–100),
+  and `ordering` (`released`, `added` or `metacritic`, prefix `-` for descending).
+  Added uses IGDB hypes. The score filter uses critic aggregates. Prefer search
+  relevance without a sort when searching by title. Count is the page length.
+  Both navigation fields remain null even when more results exist.
 
-Offline tests verify request counts with fixtures, not production latency.
+```json
+{"count":1,"next":null,"previous":null,"results":[{"id":1942,"name":"Example","background_image":null,"released":"2025-01-01","metacritic":79,"genres":[],"short_screenshots":[]}]}
+```
 
-- 25 duration records take one cold data POST. Subsequent individual reads
-  of those records need zero data POSTs while cached.
-- Ten simultaneous identical similarity requests share one data POST.
-- A successful detail lookup containing screenshots followed by a gallery
-  lookup on the same instance needs one data POST instead of two. Parallel
-  requests may still need both calls.
-- Batches fetch only uncached IDs for the same set of groups. Order does
-  not affect a group's cache key. Failed requests are never cached.
+- `/games/match` takes a required nonblank `title` and optional four-digit `year`.
+  Example result `{"id":1942,"name":"Example","released":"2025-01-01","score":4.79}`.
+  A failed match has null ID, name and release and score 0. Review ambiguous
+  editions manually. Scores are heuristic and can exceed 1.
+- `/games/:id/overview` combines the unchanged `/games/:id` body under
+  `game` with the unchanged `/games/:id/screenshots` body under `screenshots`.
+  Use it for preview, details and save. No series or optional group is loaded.
+  The example includes all legacy game fields.
 
-## Errors on the five new routes
+```json
+{
+  "game": {
+    "id": 1942, "name": "Example", "released": "2025-01-01", "metacritic": 79,
+    "background_image": null,
+    "background_image_additional": "https://images.igdb.com/igdb/image/upload/t_1080p/pic.jpg",
+    "description_raw": "Summary", "description": "Summary", "website": "",
+    "esrb_rating": null, "genres": [], "publishers": [], "developers": [],
+    "platforms": [{"platform":{"id":6,"name":"PC"}}],
+    "achievements_count": 0, "parent_achievements": []
+  },
+  "screenshots": {
+    "count": 1,
+    "results": [{"id":9,"image":"https://images.igdb.com/igdb/image/upload/t_1080p/pic.jpg"}]
+  }
+}
+```
+
+Dates use UTC YYYY-MM-DD or null. Covers, secondary images, ESRB and scores
+can be null. ESRB, when present, has id, slug and name. Companies and genres
+have id and name. Legacy platforms use client names including PC, Xbox Series
+X/S and Other. The legacy score rounds critic rating or falls back to player
+rating. Missing descriptions and website use empty strings. An empty gallery
+returns count 0 and an empty array. An omitted expansion can reuse a fresh
+gallery or display as empty without establishing a cached absence.
+Legacy details can still cache the game alone for six hours. A malformed
+image fails the combined read. Preserve saved images on empty or failed refresh until verified.
+
+- `/games/:id/game-series` returns the same card shape as similar games,
+  sorted newest first with unknown dates last. The expanded list can include
+  the current game. Empty series and galleries return `{"count":0,"results":[]}`.
+- `/games/metadata?ids=1942,1020` wraps each overview with its ID.
+  The first occurrence determines order in each array. Only uncached IDs
+  without an active read enter one sorted query with an explicit limit.
+  A concurrent lookup can join an existing query. No search cards are promoted
+  to details. A complete empty result returns all requested IDs in `missing`.
+
+```json
+{
+  "count": 1,
+  "results": [{
+    "id": 1942,
+    "game": {
+      "id":1942,"name":"Example","released":null,"metacritic":null,
+      "background_image":null,"background_image_additional":null,
+      "description_raw":"","description":"","website":"","esrb_rating":null,
+      "genres":[],"publishers":[],"developers":[],"platforms":[],
+      "achievements_count":0,"parent_achievements":[]
+    },
+    "screenshots":{"count":0,"results":[]}
+  }],
+  "missing":[1020]
+}
+```
+
+Only a successful full HTTP 200 array with unique in-scope IDs establishes
+missing records. Partial HTTP responses, invalid JSON and invalid rows fail
+the request. A syntactically valid 200 silently omitting rows has no independent
+completeness marker. Never delete library data on the strength of `missing`.
+
+## Requests, freshness and errors
+
+A fresh hit costs zero IGDB calls. Counts exclude OAuth. Each data attempt
+is a POST under `https://api.igdb.com/v4/`. A cold, expiring or rejected
+token requires a separate POST to `https://id.twitch.tv/oauth2/token`.
+Concurrent refreshes share work. Each rejected data query can retry once
+after 401, subject to the same deadline and a new permit.
+
+| GET under /api | Resource | Cold / fresh POSTs | Fresh / maximum age | Failure without usable data |
+|---|---|---|---|---|
+| /health | none | 0 / 0 | none | process only |
+| /games | games | 1 / 0 | 10 / 30 min | empty page 200 |
+| /games/match | games | 1 / 0 | 1 / 6 h for positive match | unmatched 200 |
+| /games/:id | games | 1 / 0 | 6 / 24 h | 404 |
+| /games/:id/screenshots | games | 1 / 0 | 6 / 24 h | empty 200 |
+| /games/:id/game-series | games | 1–3 / 0 | 12 / 24 h | empty 200 |
+| /games/:id/overview | games | 1 / 0 | 6 / 24 h | explicit error |
+| /games/metadata | games | 1 / 0 | 6 / 24 h per ID | explicit error |
+| /games/:id/time-to-beat | game_time_to_beats | 1 / 0 | 12 / 24 h | explicit error |
+| /games/durations | game_time_to_beats | 1 / 0 | 12 / 24 h | explicit error |
+| /games/:id/similar | games | 1 / 0 | 12 / 24 h | explicit error |
+| /games/:id/insights | games | 1 / 0 | 2 / 6 h | explicit error |
+| /games/batch | games | 1 / 0 | 2 / 6 h | explicit error |
+
+Series can read relationship IDs and then games if expansion is empty.
+A standalone gallery can reuse a complete detail expansion, including an
+active one. An older regional expansion cannot replace a newer complete
+local gallery. Details with omitted galleries may require another read. Missing
+detail and optional records are cached locally for two minutes. Failed reads
+never supply negative entries. A successful empty search or series is a page.
+Freshness expires before the hard limit to allow stale data during failures.
+
+OPTIONS returns 204 without credentials. Send an optional `X-Gamenote-Client`
+such as `web/1.2.3` or `mobile/2.0`. JSON responses are private, no-store.
+Legacy synthetic responses carry `X-Gamenote-Fallback: 1`. Never save or proxy-cache
+them, including a synthetic detail 404. Errors with explicit statuses carry
+a detail string such as `{"detail":"Catalog temporarily unavailable"}`.
 
 | Status | Meaning |
 |---|---|
-| 400 | Invalid ID list or unsupported selection |
-| 401 | Existing API secret check failed |
-| 404 | Unknown route or no row for a single lookup. A time estimate can be absent even if the game exists. |
-| 429 | Provider rate limit |
-| 502 | Upstream failure or malformed response |
-| 504 | Upstream request timed out |
+| 400 | Invalid ID, filter, repeated parameter or unsupported selection |
+| 401 | API secret missing or rejected, independent of upstream OAuth |
+| 404 | Unknown route or confirmed single-record absence, subject to the legacy fallback header |
+| 405 | Unsupported method |
+| 429 | Provider limit or pause |
+| 502 | Invalid or oversized response, repeated upstream 401 or other provider failure |
+| 503 | Admission rejected, coordinator or provider unavailable, or missing server configuration |
+| 504 | Deadline expired |
 
-Errors contain a `detail` string. Existing routes retain their established
-status codes and empty-result fallbacks for compatibility.
+Honor `Retry-After` in seconds when provided. Keep prior data on errors.
+See [operations](OPERATIONS.md) for configuration, verification and rollout.

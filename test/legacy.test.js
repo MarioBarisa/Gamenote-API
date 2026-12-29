@@ -70,7 +70,8 @@ test('existing list filters, page offset, ordering and results stay unchanged', 
 test('missing detail screenshots still allow a dedicated gallery lookup', async t => {
   const post = t.mock.method(igdb, 'post', async () => [{ id: 920, name: 'No gallery yet' }]);
   assert.equal((await request('games/920')).status, 200);
-  post.mock.mockImplementation(async () => [game]);
+  // The provider must return the requested game, not the unrelated fixture ID.
+  post.mock.mockImplementation(async () => [{ ...game, id: 920 }]);
   assert.deepEqual((await request('games/920/screenshots')).data, { count: 1, results: shots });
   assert.equal(post.mock.callCount(), 2);
 });

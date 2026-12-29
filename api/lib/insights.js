@@ -1,12 +1,14 @@
 // Optional IGDB reads. No new fields, queries or response rules on legacy routes.
 const igdb = require('./igdb');
 const { createCache } = require('./cache');
-const { sendJson } = require('./cors');
+const { mark } = require('./request');
+const { parseIds } = require('./params');
+const { sendJson, unavailable } = require('./cors');
 const { cover, image, screenshot } = require('./images');
 const { dateFromUnix } = require('./map');
 
 const HOUR = 60 * 60 * 1000;
-const LIMIT = 25;
+
 const cache = createCache(1024);
 const cardFields = ['id', 'name', 'cover.image_id', 'first_release_date',
   'themes.name', 'age_ratings.rating_category.rating'];
@@ -116,6 +118,9 @@ const groups = {
 
 function duration(row) {
   // IGDB reports averages in seconds. Zero/missing durations are not instant games.
+  if (row.count != null && (!Number.isSafeInteger(row.count) || row.count < 0)) {
+    throw new Error('Invalid submission count');
+  }
   const seconds = value => Number.isSafeInteger(value) && value > 0 ? value : null;
   return {
     id: row.game_id, main_seconds: seconds(row.hastily),
@@ -145,28 +150,46 @@ function insights(keys) {
 // A detail request and an overlapping batch can reuse individual cached rows.
 // Canonicalize cold queries but always return rows in first-requested order.
 async function read(spec, ids) {
-  const key = id => spec.key + ':' + id;
+  const key = id => 'v2:' + spec.key + ':' + id;
   const found = new Map(ids.map(id => [id, cache.get(key(id))]));
-  const missing = ids.filter(id => !found.get(id)).sort((a, b) => a - b);
+  const missing = ids.filter(id => found.get(id) === null).sort((a, b) => a - b);
   if (missing.length) {
     const body = `fields ${spec.fields.join(',')}; where ${spec.id} = (${missing.join(',')}); limit ${missing.length};`;
-    const rows = await igdb.post(spec.endpoint, body);
-    for (const row of rows) {
+    if (missing.length < ids.length) mark({ cache: 'partial' });
+    // Timestamp before I/O. Overlapping batches can finish out of order.
+    const fetchedAt = Date.now();
+    let rows;
+    try {
+      rows = await igdb.post(spec.endpoint, body);
+    } catch (error) {
+      for (const id of missing) {
+        const stale = cache.stale(key(id));
+        if (!stale) throw error;
+        found.set(id, stale);
+      }
+      return ids.map(id => found.get(id)).filter(Boolean);
+    }
+    const expected = new Set(missing);
+    const items = rows.map(row => {
       const id = row[spec.id];
-      if (!missing.includes(id)) continue;
-      const item = spec.map(row);
-      cache.set(key(id), item, spec.ttl);
+      if (!expected.delete(id)) throw new Error('Invalid catalog row');
+      return spec.map(row);
+    });
+    // Validate the entire response before publishing even one row.
+    const freshMs = spec.ttl === 6 * HOUR ? 2 * HOUR : 12 * HOUR;
+    for (const item of items) {
+      const id = item.id;
+      cache.set(key(id), item, freshMs, spec.ttl, fetchedAt);
       found.set(id, item);
+    }
+    for (const id of expected) {
+      // A newer detail may have filled the same ID while this batch waited.
+      const current = cache.record(key(id));
+      if (current && current.fetchedAt >= fetchedAt) found.set(id, current.value);
+      else cache.set(key(id), false, 120000, 120000, fetchedAt);
     }
   }
   return ids.map(id => found.get(id)).filter(Boolean);
-}
-
-function parseIds(raw) {
-  if (typeof raw !== 'string' || raw.length > LIMIT * 11) return null;
-  const list = raw.split(',');
-  if (list.length > LIMIT || list.some(id => !/^[1-9]\d{0,9}$/.test(id))) return null;
-  return [...new Set(list.map(Number))];
 }
 
 async function handleInsights(req, res, segments) {
@@ -194,7 +217,8 @@ async function handleInsights(req, res, segments) {
   try {
     const results = await read(spec, ids);
     if (batch) {
-      const missing = ids.filter(key => !results.some(row => row.id === key));
+      const present = new Set(results.map(row => row.id));
+      const missing = ids.filter(id => !present.has(id));
       return sendJson(res, { count: results.length, results, missing });
     }
     if (!results.length) return sendJson(res, { detail: 'No data available' }, 404);
@@ -204,8 +228,7 @@ async function handleInsights(req, res, segments) {
     }
     return sendJson(res, results[0]);
   } catch (error) {
-    const status = error.name === 'TimeoutError' ? 504 : error.status === 429 ? 429 : 502;
-    return sendJson(res, { detail: 'Catalog temporarily unavailable' }, status);
+    return unavailable(res, error);
   }
 }
 

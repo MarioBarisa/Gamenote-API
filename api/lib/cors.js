@@ -1,11 +1,14 @@
+const { mark } = require('./request');
+
 // Shared CORS helpers for every Vercel function.
 // The web client (Vue) calls cross-origin in production, so these headers
 // are mandatory. OPTIONS preflight requests must NOT require auth.
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Allow-Methods': 'GET, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Gamenote-Client',
+  'Access-Control-Expose-Headers': 'Retry-After, X-Gamenote-Fallback',
   'Access-Control-Max-Age': '86400',
 };
 
@@ -30,9 +33,29 @@ function handlePreflight(req, res) {
 // Shared response helpers.
 function sendJson(res, body, status = 200) {
   applyCors(res);
+  let json = JSON.stringify(body);
+  if (Buffer.byteLength(json) > 4000000) {
+    status = 502;
+    json = JSON.stringify({ detail: 'Response too large' });
+  }
+  mark({ bytes: Buffer.byteLength(json) });
+  res.setHeader('Cache-Control', 'private, no-store');
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.end(JSON.stringify(body));
+  if (!res.destroyed) res.end(json);
 }
 
-module.exports = { applyCors, handlePreflight, sendJson };
+function fallback(res, error) {
+  mark({ fallback: true, upstream: error.status || 502 });
+  res.setHeader('X-Gamenote-Fallback', '1');
+  if (error.retry) res.setHeader('Retry-After', String(error.retry));
+}
+
+function unavailable(res, error) {
+  const status = error.name === 'TimeoutError' ? 504 : error.status;
+  if (error.retry) res.setHeader('Retry-After', String(error.retry));
+  return sendJson(res, { detail: 'Catalog temporarily unavailable' },
+    [429, 503, 504].includes(status) ? status : 502);
+}
+
+module.exports = { fallback, unavailable, applyCors, handlePreflight, sendJson };
