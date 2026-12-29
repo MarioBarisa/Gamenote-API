@@ -1,4 +1,5 @@
 const { key, add, mark } = require('./request');
+const { simulate } = require('./fixture');
 const freshMs = 6 * 3600000;
 const hardMs = 24 * 3600000;
 const maxBytes = 1900000;
@@ -6,7 +7,7 @@ let retryAt = 0;
 
 // The SDK has no abort option. Bound waiting and stop issuing work on failure.
 async function access(run) {
-  if (process.env.CATALOG_L2 !== '1' || Date.now() < retryAt) return;
+  if (simulate() || process.env.CATALOG_L2 !== '1' || Date.now() < retryAt) return;
   let timer;
   try {
     const runtime = require('@vercel/functions').getCache();

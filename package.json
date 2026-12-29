@@ -4,7 +4,8 @@
   "private": true,
   "description": "DROP-IN RAWG-compatible API backed by IGDB, for the Gamenote project (Vercel serverless).",
   "scripts": {
-    "test": "node --test test/*.test.js",
+    "test": "node --require ./test/offline.js --test test/*.test.js",
+    "test:redis": "node scripts/redis-load.js",
     "smoke": "node scripts/smoke.js",
     "check": "find api scripts test -name '*.js' -not -path '*/node_modules/*' | xargs -I{} node --check {}"
   },

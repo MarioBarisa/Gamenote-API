@@ -1,4 +1,6 @@
 const { job, signal, key, mark, add, failure } = require('./request');
+const permit = require('./permit');
+const { simulate, fixture } = require('./fixture');
 const queue = require('./queue');
 const pending = new Map();
 let tokenCache;
@@ -61,7 +63,7 @@ async function send(endpoint, body, token) {
         add('throttled');
         const delay = retryMs(res.headers.get('retry-after'));
         queue.pause(delay);
-        throw failure(429, Math.ceil(delay / 1000));
+        throw Object.assign(failure(429, Math.ceil(delay / 1000)), { delay });
       }
       throw failure(res.status === 503 ? 503 : 502);
     }
@@ -80,13 +82,24 @@ async function query(endpoint, body, batch) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const token = await getToken();
     await queue.acquire(batch);
+    let lease;
+    let pauseMs = 0;
     try {
+      signal().throwIfAborted();
+      lease = await permit.acquire(batch);
       signal().throwIfAborted();
       const rows = await send(endpoint, body, token);
       if (rows) return rows;
       // A late rejection cannot invalidate another caller's newer token.
       if (tokenCache === token) tokenCache = undefined;
+    } catch (error) {
+      if (error.status === 429) {
+        pauseMs = error.delay || error.retry * 1000;
+        queue.pause(pauseMs);
+      }
+      throw error;
     } finally {
+      await permit.release(lease, pauseMs);
       queue.release();
     }
   }
@@ -94,6 +107,7 @@ async function query(endpoint, body, batch) {
 }
 
 async function post(endpoint, body, batch = false) {
+  if (simulate()) return fixture(endpoint, body);
   const id = key(endpoint, body);
   if (pending.has(id)) mark({ cache: 'shared' });
   else {
