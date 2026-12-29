@@ -16,7 +16,8 @@ reported success on the single commit. Those results apply only to that SHA.
 
 The binary full-index patch contained 14 of 15 paths. Its only tree difference
 from the PR is README.md. Both ends of copies and renames were considered.
-The source commit is outside the ancestry. The WebP matches the mobile resource
+The source commit is outside the ancestry. The separate project overview in
+114ceb7 restores the PR footer and uses the same banners as both apps. The WebP matches the mobile resource
 and the PolyForm Noncommercial 1.0.0 license including its required notice
 matches both clients byte-for-byte. The PR added no npm dependencies.
 The local target has no merge commit. The original remains open because
@@ -35,6 +36,16 @@ All 16 PR tests passed on the allowed snapshot. Both integrity tests failed
 there and all 18 passed after correction. The transport recovery test retains
 its original success assertions after the new pause and checks zero extra
 attempts during that pause. See [API contracts](API.md).
+
+## Second review of the ten commits through 9a1411d
+
+| Commits | Recheck and outcome |
+|---|---|
+| ad93d96, 79580a4 | Verified filtered content and integrity tests. Standalone galleries also reject wrong game IDs. The legacy fixture now supplies the requested 920 instead of 23. Its response assertion is unchanged. |
+| b95df8e, 3cc244c | Backoff now covers token acquisition even when a rejected body cannot be cancelled. Queue admission accounts for earlier starts and rechecks expiry at dispatch. |
+| 7b504c1, 4d6a28a, e2b6383 | Details, galleries and imports prefer newer images. Missing games invalidate earlier gallery entries. Slow duration batches cannot replace newer hits with missing records. Malformed L2 entries affect just their own key. |
+| e843d1f | Reader cancellation no longer opens the outage circuit. Successful grants now move the next local reservation forward to account for varying Redis delays. |
+| 1a6320b, 9a1411d | Split search and import success latency, check each imported ID and exercise recovery separately. Updated results below. |
 
 ## Run locally
 
@@ -101,7 +112,9 @@ bypasses Vercel routing and Netlify. Never load-test those services.
    active tokens and up to 60 days. Consider a private shared token and
    refresh lock only if cold starts cause churn.
 4. api/lib/queue.js allows six interactive and two metadata waiters for
-   800 and 2,000 ms respectively. The transport also bounds work waiting
+   800 and 2,000 ms respectively. These are upper bounds. If even the
+   earliest projected slot misses the deadline, return backpressure early.
+   The transport also bounds work waiting
    for tokens. The local scheduler allows up to eight active reads with
    310 ms spacing. Metadata starts at most once per second and gets a turn
    after three interactive starts when eligible. Interactive work can preempt
@@ -167,8 +180,9 @@ and [IGDB partnership and attribution](https://api-docs.igdb.com/#partnership).
 
 ## Local results
 
-Node 22.24.0, candidate code through 3cc244c, comparison script 1a6320b.
-37 offline tests passed. The two-process L2 test transfers a shared fixture
+Node 22.24.0, local-mode comparison after 612fbc5 with the script committed
+in ed7cf34. Redis and clean-install tests include the grant timing change in
+ed7cf34. All 48 offline tests passed. The two-process L2 test transfers a shared fixture
 snapshot to a child through the real CommonJS SDK context. The child made
 no network calls. It does not measure Vercel hit rates. A small successful
 second-process hit models one read unit for one avoided POST plus one
@@ -185,30 +199,53 @@ both reflect the slowest screen.
 
 | Version and client | HTTP successes per pass | Cold POSTs per scenario | Cold p50 / p95 / p99 | Warm p50 / p95 / p99 | Cold pre-send p95 | JSON bytes per pass |
 |---|---:|---|---|---|---:|---:|
-| PR web | 18 | 2 / 3 / 4 | 724 / 1076 / 1076 | 0 / 0 / 0 | 331 | 3084 |
-| PR mobile | 18 | 3 / 4 / 5 | 1074 / 1427 / 1427 | 0 / 0 / 0 | 703 | 3084 |
-| Candidate web | 18 | 2 / 3 / 4 | 644 / 956 / 956 | 0 / 1 / 1 | 291 | 3084 |
-| Candidate mobile | 18 | 2 / 3 / 4 | 643 / 957 / 957 | 1 / 1 / 1 | 602 | 3084 |
-| Overview | 6 | 1 / 1 / 1 | 22 / 23 / 23 | 0 / 1 / 1 | 1 | 2832 |
+| PR web | 18 | 2 / 3 / 4 | 723 / 1076 / 1076 | 0 / 0 / 0 | 331 | 3084 |
+| PR mobile | 18 | 3 / 4 / 5 | 1074 / 1426 / 1426 | 0 / 0 / 0 | 702 | 3084 |
+| Candidate web | 18 | 2 / 3 / 4 | 644 / 955 / 955 | 1 / 1 / 1 | 290 | 3084 |
+| Candidate mobile | 18 | 2 / 3 / 4 | 643 / 955 / 955 | 1 / 1 / 1 | 602 | 3084 |
+| Overview | 6 | 1 / 1 / 1 | 22 / 22 / 22 | 0 / 0 / 0 | 1 | 2832 |
 
 Every warm pass made zero POSTs. Cold peak concurrency was one with these
 short responses. No screen requests were rejected. Pre-send time includes
 routing and admission since request start or the last provider response.
-Actual cumulative queue p95 from the new API was 868 ms web, 892 ms mobile
+Actual cumulative queue p95 from the new API was 868 ms web, 891 ms mobile
 and 0 ms overview. A series can wait in multiple queues. No provider 429
-was injected in the load tests.
+was injected in the screen comparison.
 
 - Four serial batches of 25 known games yielded four successes, four POSTs,
-  48,848 bytes, p50/95/99 of 1001/1003/1003 ms and queue p95 of 981 ms.
+  48,848 bytes, p50/95/99 of 1000/1002/1002 ms and queue p95 of 978 ms.
   This excludes series. Refreshing each series can add 100 client requests
   and up to 300 provider reads. Unknown titles cost extra.
-- Twenty distinct searches competing with ten imports of 100 games used
-  four rounds of one active batch per account. Each rejection retained its
-  batch for resume. Of 60 requests, 3 searches and 8 batches succeeded,
-  49 were shed (81.7%, including legacy fallbacks). 800 games remained.
-  There were 11 POSTs, peak one, 100,720 bytes, p50/95/99 of 13/1975/2003 ms
-  and queue p95 of 1939 ms. Fast failures depress the median. This is
-  overload protection, with poor success under a simultaneous burst.
+
+### Twenty searches and ten simultaneous imports
+
+Each account starts with four batches of 25 distinct games. The first
+experiment keeps the four synchronized rounds and fixed account order.
+There is one outstanding batch per account. Failed batches stay at the
+front of each list. A second experiment resumes only remaining IDs, rotating
+through the lists one batch at a time. It also simulates explicit confirmation
+of the remaining searches. No automatic retries or account scheduler were
+added to the API. Real clients must implement pacing and respect Retry-After.
+
+| Local phase | HTTP | Successful searches / batches | Fallbacks / 503 | POSTs | p50 / p95 / p99 ms | Queue p95 ms |
+|---|---:|---|---|---:|---|---:|
+| Synchronized | 60 | 3 / 8 | 17 / 32 | 11 | 18 / 1025 / 1976 | 1001 |
+| Paced resume | 49 | 17 / 32 | 0 / 0 | 49 | 690 / 1002 / 1003 | 979 |
+
+The first 800 ms can fit starts at 0, 310 and 620 ms. Search fallback
+responses still carry HTTP 200. Only two accounts got through in the
+synchronized burst. The same 49 of 60 requests were shed as before the
+review. Queue p95 fell from 1939 to 1001 ms. This includes fast rejections.
+Successful search and batch p95 were 664 and 1976 ms respectively. The
+burst returned 100,720 bytes and left 800 games. Do not equate admission
+control with adequate capacity for synchronized imports.
+
+The paced phase took 31.364 s and returned 394,932 bytes. Its successful
+search and batch p95 were 311 and 1002 ms. Both phases peaked at one open
+provider request. All ten accounts finished across the two phases. The
+harness checks that all 1,000 IDs were returned exactly once, in requested
+order within each batch. Independent users may still collide. This models
+an orderly resumption and does not guarantee fairness between accounts.
 
 The deterministic comparison schedules 400 arrivals 275 ms apart, an 800 ms
 queue and 0–89 ms receiver jitter. Command projections assume one successful
@@ -231,10 +268,12 @@ pause extension, starts across second boundaries and bodies held 2.9 seconds.
 The Node 22 run received 32 sends with nine rejected or late requests, peak
 four per sliding second and seven open. Script accounting including the
 lost lease was 292 commands excluding setup and diagnostic probes. The fast
-phase delivered 15 of 16 at 3.16 starts/s. The 295 ms generator interval,
+phase delivered 15 of 16 at 3.15 starts/s. The 295 ms generator interval,
 CLI overhead and a missed slot left this below 3.5/s. Keep the safety margin
 until regional round-trip and arrival jitter are known. Neither simulation
-establishes production latency or capacity.
+establishes production latency or capacity. A separate 429 probe after
+the measured load confirmed that a second process made no HTTP attempt
+during the pause, then succeeded after expiry. No active leases remained.
 
 ## Adoption after the owner's push
 

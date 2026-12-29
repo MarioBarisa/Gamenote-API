@@ -199,9 +199,10 @@ can be null. ESRB, when present, has id, slug and name. Companies and genres
 have id and name. Legacy platforms use client names including PC, Xbox Series
 X/S and Other. The legacy score rounds critic rating or falls back to player
 rating. Missing descriptions and website use empty strings. An empty gallery
-returns count 0 and an empty array. An omitted expansion displays as empty
-without establishing a cached absence. A malformed image fails the combined
-read. Preserve saved images on empty or failed refresh until verified.
+returns count 0 and an empty array. An omitted expansion can reuse a fresh
+gallery or display as empty without establishing a cached absence.
+Legacy details can still cache the game alone for six hours. A malformed
+image fails the combined read. Preserve saved images on empty or failed refresh until verified.
 
 - `/games/:id/game-series` returns the same card shape as similar games,
   sorted newest first with unknown dates last. The expanded list can include
@@ -261,7 +262,8 @@ after 401, subject to the same deadline and a new permit.
 
 Series can read relationship IDs and then games if expansion is empty.
 A standalone gallery can reuse a complete detail expansion, including an
-active one. Details with omitted galleries may require another read. Missing
+active one. An older regional expansion cannot replace a newer complete
+local gallery. Details with omitted galleries may require another read. Missing
 detail and optional records are cached locally for two minutes. Failed reads
 never supply negative entries. A successful empty search or series is a page.
 Freshness expires before the hard limit to allow stale data during failures.
