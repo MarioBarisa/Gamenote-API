@@ -106,6 +106,7 @@ async function query(endpoint, body, batch, recheck) {
       // A lighter read may have been fulfilled by a queued detail expansion.
       if (recheck?.()) return null;
       lease = await permit.acquire(batch);
+      if (lease) queue.confirmGrant(batch);
       signal().throwIfAborted();
       // Another active response may have started a pause during acquisition.
       queue.checkPause();

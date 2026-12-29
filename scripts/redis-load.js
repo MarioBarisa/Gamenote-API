@@ -19,11 +19,16 @@ async function main() {
   let active = 0;
   let peak = 0;
   let bodyMs = 10;
+  let throttle = false;
   const server = createServer((req, res) => {
     req.resume();
     starts.push(performance.now());
     peak = Math.max(peak, ++active);
     res.on('close', () => active--);
+    if (throttle) {
+      res.writeHead(429, { 'Retry-After': '2' });
+      return res.end();
+    }
     res.write('[');
     setTimeout(() => res.end(']'), bodyMs);
   });
@@ -87,15 +92,40 @@ async function main() {
     for (let i = 0; i < 80 && results.size < 41; i++) await sleep(100);
     assert.equal(results.size, 41);
     assert.ok(!state().active[lost]);
+    assert.deepEqual(Object.keys(state().active), []);
+    const loadCommands = costs.reduce((a, b) => a + b) + 4;
     let window = 0;
     for (let i = 0; i < starts.length; i++) {
       window = Math.max(window, starts.filter(time => time >= starts[i] && time < starts[i]+1000).length);
     }
     const denied = [...results.values()].filter(status => status === 503).length;
-    console.log({ fast, rate, received: starts.length, peak, window, denied, commands: costs.reduce((a,b) => a+b)+4 });
+    console.log({ fast, rate, received: starts.length, peak, window, denied, commands: loadCommands });
     assert.equal(starts.length + denied, results.size);
     assert.ok(window <= 4 && peak <= 7 && peak >= 5 && fast >= 12);
     assert.equal(active, 0);
+
+    // Check cross-process backoff through the full transport, including release.
+    async function probe(index, id, expected) {
+      const worker = workers[index];
+      const result = once(worker, 'message', { signal: AbortSignal.timeout(3000) });
+      worker.send({ id });
+      const [reply] = await result;
+      assert.equal(reply.id, id);
+      assert.equal(reply.status, expected);
+    }
+    const before = starts.length;
+    throttle = true;
+    await probe(0, 100, 429);
+    throttle = false;
+    await probe(1, 101, 429);
+    assert.equal(starts.length, before + 1);
+    assert.deepEqual(Object.keys(state().active), []);
+    await sleep(2050);
+    bodyMs = 10;
+    await probe(1, 102, 200);
+    assert.equal(starts.length, before + 2);
+    assert.deepEqual(Object.keys(state().active), []);
+    console.log('Cross-process 429, expiry and recovery passed');
   } finally {
     for (const worker of workers) if (worker.connected) worker.disconnect();
     server.close();

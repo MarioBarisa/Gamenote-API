@@ -35,7 +35,7 @@ let active = 0;
 const report = console.log;
 console.log = line => {
   const metrics = JSON.parse(line);
-  if (metrics.fallback) stats.rejected++;
+  if (metrics.fallback) stats.fallbacks = (stats.fallbacks || 0) + 1;
   stats.queue.push(metrics.queueMs);
 };
 Object.assign(process.env, {
@@ -70,7 +70,7 @@ function reset() {
 async function call(request, path, query) {
   stats.http++;
   const result = await scope.run({ ready: performance.now() }, () => request(path, query));
-  if (result.status !== 200) stats.rejected++;
+  if (result.status !== 200 || result.headers['X-Gamenote-Fallback']) stats.rejected++;
   stats.bytes += Buffer.byteLength(JSON.stringify(result.data));
   return result;
 }
@@ -118,28 +118,90 @@ async function compare(request, label, clients) {
 
 async function burst(request) {
   reset();
+  const saved = new Set();
+  const deferred = [];
+  let retryAt = 0;
+  let timing = { search: [], import: [] };
+
   async function measure(path, params, type) {
     const start = performance.now();
-    const result = await call(request,path,params);
-    const ok = result.status === 200 && !result.headers['X-Gamenote-Fallback'];
-    stats.latency.push(performance.now()-start);
-    if (ok) stats[type] = (stats[type] || 0)+1;
-    return ok;
+    const result = await call(request, path, params);
+    const elapsed = performance.now() - start;
+    stats.latency.push(elapsed);
+    if (result.status !== 200 || result.headers['X-Gamenote-Fallback']) {
+      const seconds = Number(result.headers['Retry-After']);
+      assert.ok(seconds > 0);
+      retryAt = Math.max(retryAt, performance.now() + seconds * 1000);
+      return false;
+    }
+    timing[type].push(elapsed);
+    if (type === 'import') {
+      const received = result.data.results.map(row => row.id);
+      assert.deepEqual(received, params.ids.split(',').map(Number));
+      assert.deepEqual(result.data.missing, []);
+      for (const id of received) {
+        assert.ok(!saved.has(id));
+        saved.add(id);
+      }
+    } else {
+      assert.equal(result.data.count, 1);
+    }
+    return true;
   }
-  const imports = Array.from({ length: 10 }, (_,i) => Array.from({ length: 4 }, (_,j) =>
-    Array.from({ length: 25 }, (_,k) => 10000+100*i+25*j+k).join(',')));
-  const searches = Array.from({ length: 20 }, (_,i) => measure('games',{ search: 'Query '+i },'search'));
-  // One active batch per account. Keep rejected batches at the head for resume.
+
+  function reportProgress(name) {
+    stats.search = timing.search.length;
+    stats.import = timing.import.length;
+    stats.searchSuccessP95 = percentile(timing.search, 95);
+    stats.importSuccessP95 = percentile(timing.import, 95);
+    stats.remaining = 1000 - saved.size;
+    stats.accountsStarted = imports.filter(batches => batches.length < 4).length;
+    summarize(name);
+  }
+
+  async function nextBatch(batches) {
+    if (!batches.length) return;
+    if (await measure('games/metadata', { ids: batches[0] }, 'import')) batches.shift();
+  }
+
+  const imports = Array.from({ length: 10 }, (_, i) => Array.from({ length: 4 }, (_, j) =>
+    Array.from({ length: 25 }, (_, k) => 10000 + 100*i + 25*j + k).join(',')));
+  const searches = Array.from({ length: 20 }, async (_, i) => {
+    const search = 'Query ' + i;
+    if (!await measure('games', { search }, 'search')) deferred.push(search);
+  });
+  // Keep the original synchronized burst separate from the recovery experiment.
   for (let round = 0; round < 4; round++) {
-    await Promise.all(imports.map(async batches => {
-      if (await measure('games/metadata',{ ids: batches[0] },'import')) batches.shift();
-    }));
+    await Promise.all(imports.map(nextBatch));
     if (round === 0) await Promise.all(searches);
-    await sleep(1050);
+    await sleep(Math.max(1050, retryAt - performance.now() + 10));
   }
-  stats.remaining = imports.reduce((n,list) => n+list.length*25,0);
-  summarize('20 searches + 10 imports');
-  assert.ok(stats.search && stats.import);
+  reportProgress('20 searches + 10 imports');
+  assert.equal(stats.http, 60);
+  assert.equal(stats.search, 3);
+  assert.equal(stats.attempts, stats.search + stats.import);
+  assert.ok(stats.import > 0);
+
+  // Simulate a client resuming only unfinished work, rotating accounts.
+  // Search retries here represent explicit reconfirmation, never server retries.
+  reset();
+  timing = { search: [], import: [] };
+  const started = performance.now();
+  for (let round = 0; round < 4; round++) {
+    for (const batches of imports) {
+      if (!batches.length) continue;
+      const search = deferred.shift();
+      if (search) assert.ok(await measure('games', { search }, 'search'));
+      await nextBatch(batches);
+      if (retryAt > performance.now()) await sleep(retryAt - performance.now() + 10);
+    }
+  }
+  stats.elapsedMs = Math.round(performance.now() - started);
+  reportProgress('paced resume');
+  assert.equal(saved.size, 1000);
+  assert.equal(deferred.length, 0);
+  assert.equal(stats.rejected, 0);
+  assert.equal(stats.attempts, stats.http);
 }
 
 // Replay a saturated FIFO with one new interactive task every 275 ms.

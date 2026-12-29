@@ -58,6 +58,15 @@ function dispatch() {
   dispatch();
 }
 
+// The Redis round trip can vary. Spacing from local dispatch alone lets a
+// fast second reservation reach the primary too early and waste a command.
+function confirmGrant(batch) {
+  const now = Date.now();
+  nextStart = Math.max(nextStart, now + spacingMs());
+  if (batch) nextImport = Math.max(nextImport, now + 1000);
+  // A pending wake will recheck both limits before dispatch.
+}
+
 function release() {
   active--;
   dispatch();
@@ -104,4 +113,4 @@ async function acquire(batch) {
   }
 }
 
-module.exports = { acquire, release, pause, checkPause };
+module.exports = { acquire, confirmGrant, release, pause, checkPause };

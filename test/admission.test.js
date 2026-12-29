@@ -63,3 +63,29 @@ test('a provider pause survives a failing body cancellation', async t => {
   assert.equal(second.headers['Retry-After'], '5');
   assert.equal(network.mock.callCount(), calls);
 });
+
+test('queued Redis requests leave a full gap after a delayed permit arrives', async t => {
+  const base = Date.now() + 60000;
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: base });
+  process.env.IGDB_COORDINATION = 'redis';
+  t.after(() => delete process.env.IGDB_COORDINATION);
+  const grantTimes = [];
+  const { setImmediate: drain } = require('node:timers/promises');
+  t.mock.method(permit, 'acquire', async () => {
+    if (!grantTimes.length) await new Promise(resolve => setTimeout(resolve, 60));
+    grantTimes.push(Date.now() - base);
+    return 'lease';
+  });
+  t.mock.method(permit, 'release', async () => {});
+  t.mock.method(global, 'fetch', async url => url.includes('oauth2')
+    ? Response.json({ access_token: 'fixture', expires_in: 3600 })
+    : Response.json([]));
+  const reads = [request('games/210/overview'), request('games/211/overview')];
+  await drain();
+  for (const ms of [60, 220, 60]) {
+    t.mock.timers.tick(ms);
+    await drain();
+  }
+  await Promise.all(reads);
+  assert.deepEqual(grantTimes, [60, 340]);
+});
