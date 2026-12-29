@@ -6,6 +6,7 @@ const DETAIL_FIELDS =
   'age_ratings.organization, age_ratings.rating_category, ' +
   'involved_companies.developer, screenshots.id, screenshots.image_id, artworks.image_id';
 
+const { parseIds } = require('./params');
 const igdb = require('./igdb');
 const cache = require('./cache');
 const { job, mark, failure, signal } = require('./request');
@@ -68,18 +69,91 @@ async function load(id) {
   }
 }
 
-function read(id) {
-  const cached = cache.get('details:' + id);
-  if (cached !== null) {
-    mark({ cache: 'l1' });
-    return cached;
+// Bulk imports skip regional I/O. Map every row before publishing anything.
+// A 206, invalid JSON or a failed read is already rejected by the transport.
+async function loadBatch(ids) {
+  const fetchedAt = Date.now();
+  const body = `fields ${DETAIL_FIELDS}; where id = (${ids.join(',')}); limit ${ids.length};`;
+  let rows;
+  try {
+    rows = await igdb.post('games', body, true);
+  } catch (error) {
+    const stale = new Map();
+    for (const id of ids) {
+      const value = cache.stale('details:' + id);
+      if (!value) throw error;
+      stale.set(id, value);
+    }
+    return stale;
   }
-  if (active.has(id)) mark({ cache: 'shared' });
-  else {
-    if (active.size >= 64) throw failure(503, 1);
-    active.set(id, job(() => load(id), () => active.delete(id)));
+  signal().throwIfAborted();
+  const expected = new Set(ids);
+  const found = new Map();
+  for (const row of rows) {
+    if (!expected.delete(row?.id)) throw failure(502);
+    found.set(row.id, overview(row));
   }
-  return active.get(id)();
+  for (const row of rows) {
+    if (Array.isArray(row.screenshots)) publish(row.id, found.get(row.id), fetchedAt);
+  }
+  for (const id of expected) cache.set('details:' + id, false, 120000);
+  return found;
+}
+
+/** Each active ID points to a join function for its owning query.
+ * Join each distinct query once, then project only the requested IDs. */
+async function readMany(ids, batch) {
+  const found = new Map();
+  const joins = new Set();
+  const missing = [];
+  for (const id of ids) {
+    const cached = cache.get('details:' + id);
+    if (cached !== null) found.set(id, cached);
+    else if (active.has(id)) joins.add(active.get(id));
+    else missing.push(id);
+  }
+  if (joins.size) mark({ cache: 'shared' });
+  if (missing.length) {
+    if (active.size + missing.length > 100) throw failure(503, 1);
+    missing.sort((a,b) => a-b);
+    const join = job(async () => {
+      if (batch) return loadBatch(missing);
+      const id = missing[0];
+      return new Map([[id, await load(id)]]);
+    }, () => {
+      for (const id of missing) active.delete(id);
+    });
+    for (const id of missing) active.set(id, join);
+    joins.add(join);
+  }
+  // At most 25 queries, all but one already running.
+  const groups = await Promise.all([...joins].map(join => join()));
+  for (const group of groups) {
+    for (const [id, value] of group) found.set(id, value);
+  }
+  return found;
+}
+
+async function read(id) {
+  return (await readMany([id], false)).get(id);
+}
+
+async function handleMetadata(req, res) {
+  const ids = parseIds(req.query?.ids);
+  if (!ids) return sendJson(res, { detail: 'Expected 1–25 positive game IDs' }, 400);
+  try {
+    const found = await readMany(ids, true);
+    const results = [];
+    const missing = [];
+    for (const id of ids) {
+      const item = found.get(id);
+      if (item) results.push({ id, ...item });
+      else missing.push(id);
+    }
+    return sendJson(res, { count: results.length, results, missing });
+  } catch (error) {
+    return unavailable(res, error);
+  }
 }
 
 async function handleGame(res, id, combined) {
@@ -119,4 +193,4 @@ async function handleScreenshots(res, id) {
   }
 }
 
-module.exports = { handleGame, handleScreenshots };
+module.exports = { handleGame, handleScreenshots, handleMetadata };

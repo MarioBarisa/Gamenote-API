@@ -17,7 +17,7 @@ const { handlePreflight, sendJson, fallback } = require('./lib/cors');
 const { authenticate } = require('./lib/auth');
 const igdb = require('./lib/igdb');
 const cache = require('./lib/cache');
-const { handleGame, handleScreenshots } = require('./lib/details');
+const { handleGame, handleScreenshots, handleMetadata } = require('./lib/details');
 const { handleInsights } = require('./lib/insights');
 const { cover } = require('./lib/images');
 const { toListItem, dateFromUnix } = require('./lib/map');
@@ -256,7 +256,7 @@ async function handleMatch(req, res) {
 
 const listParams = ['search', 'page', 'page_size', 'ordering', 'dates', 'metacritic'];
 const groups = {
-  batch: ['ids', 'include'], durations: ['ids'], insights: ['include'], match: ['title', 'year'],
+  metadata: ['ids'], batch: ['ids', 'include'], durations: ['ids'], insights: ['include'], match: ['title', 'year'],
 };
 const sections = ['overview', 'similar', 'insights', 'time-to-beat', 'screenshots', 'game-series'];
 
@@ -278,10 +278,11 @@ async function route(req, res) {
     mark({ route: '/games' });
     return validParams(req, listParams) ? handleGames(req, res) : invalid();
   }
-  if (['match', 'durations', 'batch'].includes(b)) {
+  if (['match', 'durations', 'batch', 'metadata'].includes(b)) {
     mark({ route: '/games/' + b });
     if (c) return missing();
     if (!validParams(req, groups[b])) return invalid();
+    if (b === 'metadata') return handleMetadata(req, res);
     if (b === 'match') return handleMatch(req, res);
     return handleInsights(req, res, segments);
   }
