@@ -18,8 +18,8 @@ const { authenticate } = require('./lib/auth');
 const igdb = require('./lib/igdb');
 const cache = require('./lib/cache');
 const { handleInsights } = require('./lib/insights');
-const { cover, screenshot } = require('./lib/images');
-const { toListItem, toDetails, dateFromUnix } = require('./lib/map');
+const { cover } = require('./lib/images');
+const { toListItem, dateFromUnix } = require('./lib/map');
 
 function one(v) {
   return Array.isArray(v) ? v[0] : v;
@@ -114,72 +114,7 @@ async function handleGames(req, res) {
 
 // ---------- details ----------
 
-const DETAIL_FIELDS =
-  'name, summary, cover.image_id, first_release_date, aggregated_rating, rating, ' +
-  'genres.id, genres.name, involved_companies.publisher, ' +
-  'involved_companies.company.id, involved_companies.company.name, ' +
-  'platforms.id, platforms.name, websites.category, websites.url, ' +
-  'age_ratings.organization, age_ratings.rating_category, ' +
-  'involved_companies.developer, screenshots.id, screenshots.image_id, artworks.image_id';
-const DETAIL_TTL = 48 * 60 * 60 * 1000;
-
-async function handleGame(req, res, id) {
-  const cacheKey = `details:${id}`;
-  const cached = cache.get(cacheKey);
-  if (cached) {
-    mark({ cache: 'l1' });
-    return sendJson(res, cached);
-  }
-
-  try {
-    const rows = await igdb.post('games', `fields ${DETAIL_FIELDS}; where id = ${id}; limit 1;`);
-    const game = rows && rows[0];
-    if (!game) return sendJson(res, { detail: 'Not found' }, 404);
-    const payload = toDetails(game);
-    // The existing detail query already includes these fields. Preserve a
-    // fresher dedicated result and leave the legacy response shape intact.
-    if (Array.isArray(game.screenshots) && game.screenshots.length &&
-        game.screenshots.every(s => Number.isSafeInteger(s?.id) && s.id > 0 && s.image_id) && !cache.get(`shots:${id}`)) {
-      cache.set(`shots:${id}`, screenshotPage(game.screenshots), SHOT_TTL);
-    }
-    cache.set(cacheKey, payload, DETAIL_TTL);
-    return sendJson(res, payload);
-  } catch (err) {
-    fallback(res, err);
-    return sendJson(res, { detail: 'Not found' }, 404);
-  }
-}
-
-// ---------- screenshots ----------
-
-const SHOT_TTL = 7 * 24 * 60 * 60 * 1000;
-
-function screenshotPage(shots) {
-  return {
-    count: shots.length,
-    results: shots.map((s) => ({ id: s.id, image: screenshot(s.image_id) })),
-  };
-}
-
-async function handleScreenshots(req, res, id) {
-  const cacheKey = `shots:${id}`;
-  const cached = cache.get(cacheKey);
-  if (cached) {
-    mark({ cache: 'l1' });
-    return sendJson(res, cached);
-  }
-
-  try {
-    const rows = await igdb.post('games', `fields screenshots.id, screenshots.image_id; where id = ${id}; limit 1;`);
-    const shots = (rows && rows[0] && rows[0].screenshots) || [];
-    const payload = screenshotPage(shots);
-    cache.set(cacheKey, payload, SHOT_TTL);
-    return sendJson(res, payload);
-  } catch (err) {
-    fallback(res, err);
-    return sendJson(res, { count: 0, results: [] });
-  }
-}
+const { handleGame, handleScreenshots } = require('./lib/details');
 
 // ---------- series ----------
 
@@ -223,12 +158,16 @@ async function handleSeries(req, res, id) {
     // Fallback: resolve franchise/collection ids in two steps.
     if (rels.length === 0) {
       const g = await igdb.post('games', `fields franchises, collections; where id = ${id}; limit 1;`);
-      const ids = [...((g[0] || {}).franchises || []), ...((g[0] || {}).collections || [])];
-      if (ids.length) {
-        rels = await igdb.post(
-          'games',
-          `fields ${SERIES_FIELDS}; where (franchises = (${ids.join(',')}) | collections = (${ids.join(',')})) & id != ${id}; limit 50;`
-        );
+      // Collections and franchises have independent ID spaces.
+      const filters = [];
+      for (const relation of ['franchises', 'collections']) {
+        const ids = g[0]?.[relation] || [];
+        if (!ids.every(id => Number.isSafeInteger(id) && id > 0)) throw new Error('Invalid relation');
+        if (ids.length) filters.push(`${relation} = (${ids.join(',')})`);
+      }
+      if (filters.length) {
+        rels = await igdb.post('games',
+          `fields ${SERIES_FIELDS}; where (${filters.join(' | ')}) & id != ${id}; limit 50;`);
       }
     }
 
@@ -316,7 +255,7 @@ const listParams = ['search', 'page', 'page_size', 'ordering', 'dates', 'metacri
 const groups = {
   batch: ['ids', 'include'], durations: ['ids'], insights: ['include'], match: ['title', 'year'],
 };
-const sections = ['similar', 'insights', 'time-to-beat', 'screenshots', 'game-series'];
+const sections = ['overview', 'similar', 'insights', 'time-to-beat', 'screenshots', 'game-series'];
 
 async function route(req, res) {
   if (handlePreflight(req, res)) return;
@@ -346,8 +285,8 @@ async function route(req, res) {
   if (c && !sections.includes(c)) return missing();
   mark({ route: '/games/:id' + (c ? '/' + c : '') });
   if (!idPattern.test(b) || !validParams(req, groups[c] || [])) return invalid();
-  if (!c) return handleGame(req, res, Number(b));
-  if (c === 'screenshots') return handleScreenshots(req, res, Number(b));
+  if (!c || c === 'overview') return handleGame(res, Number(b), Boolean(c));
+  if (c === 'screenshots') return handleScreenshots(res, Number(b));
   if (c === 'game-series') return handleSeries(req, res, Number(b));
   return handleInsights(req, res, segments);
 }
