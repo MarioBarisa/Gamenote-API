@@ -6,6 +6,7 @@
   "scripts": {
     "test": "node --require ./test/offline.js --test test/*.test.js",
     "test:redis": "node scripts/redis-load.js",
+    "compare": "node scripts/compare.js",
     "smoke": "node scripts/smoke.js",
     "check": "find api scripts test -name '*.js' -not -path '*/node_modules/*' | xargs -I{} node --check {}"
   },
