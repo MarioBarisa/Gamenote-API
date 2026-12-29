@@ -1,352 +1,425 @@
 # Catalog deployment and verification
 
-## Local review of PR 1
+The API stays on one CommonJS Node function with one Twitch application.
+Existing clients can keep their routes and credentials. No library migration
+is needed. Both managed services default to off. A successful response under
+the old contract may be a temporary substitute. See the [13 route contracts,
+provider calls, TTLs and statuses](API.md).
 
-On December 29, 2026 [PR 1](https://github.com/MarioBarisa/Gamenote-API/pull/1)
-by MarioBarisa was open, mergeable into main, with no review threads or
-outstanding human comments. Vercel, Vercel Preview Comments and contracts
-reported success on the single commit. Those results apply only to that SHA.
+## Scope and evidence
 
-| Reference | Commit |
-|---|---|
-| main, origin/main, merge base and refs/review/pr1-base | a0a88e0c86b4cd0721a79d300264f3b458aaf9a2 |
-| feat/igdb-game-insights and refs/review/pr1-head | 48b807591bc028df3a588b2ec15e69246b6fad67 |
-| Filtered snapshot on catalog-candidate | ad93d964443d5b71b65eb706ed9dcfe54d6308ca |
-| First corrected candidate | 79580a4661ac6b7da8fb3774d0e8d7a977365102 |
+The reference points for [PR 1](https://github.com/MarioBarisa/Gamenote-API/pull/1)
+are main `a0a88e0c86b4cd0721a79d300264f3b458aaf9a2`, the original PR
+`48b807591bc028df3a588b2ec15e69246b6fad67` and the reviewed candidate
+`6e4a3c2654294ca82a0602b5bcc6d7576eaa7030`. The original PR added time
+estimates, similar games, profile fields, opt-in batches and the matching
+license. The candidate added overview, import metadata, validation, caching
+and scheduling. It kept the original relation namespaces distinct, rejected
+unrelated IDs and fixed Unicode match keys. The corrections below build on
+that work. They preserve the pre-existing documentation assets of each branch.
 
-The binary full-index patch contained 14 of 15 paths. Its only tree difference
-from the PR is README.md. Both ends of copies and renames were considered.
-The source commit is outside the ancestry. The separate project overview in
-114ceb7 restores the PR footer and uses the same banners as both apps. The WebP matches the mobile resource
-and the PolyForm Noncommercial 1.0.0 license including its required notice
-matches both clients byte-for-byte. The PR added no npm dependencies.
-The local target has no merge commit. The original remains open because
-the following failures persist on its branch.
-
-| Severity | Evidence and consequence | Local change |
+| Review finding | Change | Regression evidence |
 |---|---|---|
-| Blocking | api/lib/insights.js ignored unrelated rows. Requesting 12 and receiving 15 produced a false missing 12 with status 200. | Validate membership and uniqueness before publishing. |
-| Blocking | api/index.js seeded the gallery from an image with image_id but no ID. The next request returned an invalid card without another read. | Require valid images and protect the gallery from incomplete expansions. |
-| High under load | api/lib/igdb.js chained unlimited waiters, had separate OAuth timeouts and no shared 429 pause. | Bound admission, share cancellation and account for every attempt. |
-| Medium | api/index.js accepted unknown ID suffixes, combined separate relation ID spaces and discarded Unicode in match scoring. | Explicit routes, independent predicates, Unicode and versioned match keys. |
-| Medium | Legacy empty fallback pages could be cached by a proxy. | No-store plus an explicit signal. Update the proxy before relying on it. |
-
-Base syntax passed. Four legacy tests passed against an isolated copy of main.
-All 16 PR tests passed on the allowed snapshot. Both integrity tests failed
-there and all 18 passed after correction. The transport recovery test retains
-its original success assertions after the new pause and checks zero extra
-attempts during that pause. See [API contracts](API.md).
-
-## Second review of the ten commits through 9a1411d
-
-| Commits | Recheck and outcome |
-|---|---|
-| ad93d96, 79580a4 | Verified filtered content and integrity tests. Standalone galleries also reject wrong game IDs. The legacy fixture now supplies the requested 920 instead of 23. Its response assertion is unchanged. |
-| b95df8e, 3cc244c | Backoff now covers token acquisition even when a rejected body cannot be cancelled. Queue admission accounts for earlier starts and rechecks expiry at dispatch. |
-| 7b504c1, 4d6a28a, e2b6383 | Details, galleries and imports prefer newer images. Missing games invalidate earlier gallery entries. Slow duration batches cannot replace newer hits with missing records. Malformed L2 entries affect just their own key. |
-| e843d1f | Reader cancellation no longer opens the outage circuit. Successful grants now move the next local reservation forward to account for varying Redis delays. |
-| 1a6320b, 9a1411d | Split search and import success latency, check each imported ID and exercise recovery separately. Updated results below. |
+| A partial screenshot caused a false legacy 404 | `details.js` validates the game separately. A broken expansion fails strict readers without hiding a valid base game. A missing row from a broken batch stays unconfirmed. | `detail-compat.test.js` covers both arrival orders, joins, invalid images, follow-up gallery and missing IDs. |
+| Imports consumed foreground slots | `index.js`, `insights.js`, `details.js`, `request.js` and `queue.js` separate three kinds of work and accept a downgrade-only import header. | `priority.test.js`, `burst.test.js` and `pressure.test.js` cover search at +55 ms, reversed starts, independent retries, details and fairness. |
+| Web cached temporary empties for five minutes and Mobile displayed them | The legacy signal remains stable. Separate [Web](integration/web.patch) and [Mobile](integration/mobile.patch) proposals keep results and offer retry. | Both patches contain tests. They require separate client releases. |
+| Three instances lost all searches after one competing reservation | `permit.js` returns a millisecond hint. A foreground request may recheck once within its remaining budget. | `redis-cost.test.js` and `scripts/redis-load.js` check a second denial, pauses, cancellation and six four-process collisions. |
+| Slow Redis could consume quota with no useful traffic | Reject late grants, release the owned lease, back off locally for two seconds and account for uncertain commands. | `admission.test.js`, `limits.test.js`, `redis-cost.test.js` and server command statistics. |
+| An old regional game reappeared after negative expiry | `catalogCache.js` records a separate absence timestamp. The reader rejects older regional results and discards older stale data before fallback. | `detail-compat.test.js`, `cache.test.js` and `cache-races.test.js` cover races, expiry and malformed entries. |
+| Smoke could pass on simulated data | The manual command requires a local opt-in, checks all schemas, counts physical attempts and stops on the first failure. | `smoke.test.js` and `resilience.test.js` use synthetic data only. |
 
 ## Run locally
 
-Use Node 22 or later. CI uses Node 22. The only direct production dependency,
-@vercel/functions 4.0.8, provides the supported CommonJS Runtime Cache entry
-point. The lockfile fixes its dependency tree. Upstash uses native fetch.
-Keep the existing single CommonJS handler and vercel.json rewrite.
+Use Node 22. The only direct production dependency is `@vercel/functions`
+4.0.8 for the CommonJS Runtime Cache entry point. The Redis client uses
+native fetch. Keep all product credentials out of CI and previews.
 
 ```sh
 npm ci --ignore-scripts
 npm run check
 npm test
-npm run compare
 npm run test:redis
+npm run compare
 ```
 
-Install dependencies in a clean disposable copy for a pristine verification.
-The standard GitHub checks run installation, syntax and offline contracts.
-The tests substitute external calls and block unexpected fetches. The last
-two commands are separate timing experiments. Comparison needs the full Git
-history with the filtered snapshot. Redis verification needs redis-server and
-redis-cli (tested with 7.2.7), a local Unix socket and loopback HTTP. It
-spawns a disposable server without persistence. No provider account is used.
+Tests replace external fetches and clear provider settings. The Redis check
+requires `redis-server` and `redis-cli`. It starts a disposable process on
+a private Unix socket without persistence and an HTTP receiver on loopback.
+It does not use another Redis instance. The worker receives fixture settings
+only. CI runs syntax, offline tests and the local Redis check. No real smoke
+or timing comparison runs automatically.
 
-For local HTTP development use the existing Vercel CLI workflow
-(`vercel dev` with local settings). For a real credentialed router check,
-use `npm run smoke -- "Example"` with a known title and available quota.
-Smoke loads local .env, calls real Twitch and IGDB outside simulation and
-bypasses Vercel routing and Netlify. Never load-test those services.
+The default comparison works without Git history and reports omitted
+references. To reproduce the historical comparison, supply the two **trusted**
+local commits below. It runs their API code with mocked providers. Git
+receives only the executable path and a no-lazy-fetch setting. Missing
+explicit references fail visibly.
 
-| Variable | Type and default | Action |
-|---|---|---|
-| IGDB_CLIENT_ID, IGDB_CLIENT_SECRET | Server strings, unset | Required for live reads. Use a single application. |
-| API_SECRET | Shared string, unset | Set on the server. With VERCEL present an unset secret rejects access. Local development without it is open. |
-| VERCEL, VERCEL_ENV, CI | Platform flags | Preview and CI=true simulate data by default. Keep preview separate. |
-| CATALOG_LIVE | String 1, off by default | Override simulation only for an authorized live check with the same coordination domain. Normal production uses live data. |
-| CATALOG_METRICS | String 1, off | Emit sanitized per-request JSON to aggregate. Remove to disable. |
-| CATALOG_L2 | String 1, off | Enable regional detail reads and writes. Remove to fall back to L1. |
-| IGDB_COORDINATION | local by default, or redis | Use redis on every live deployment sharing the credential. Other nonempty values fail closed. |
-| UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN | Server strings, unset | Required only in redis mode. Use the regional primary HTTPS endpoint on upstash.io and a write-capable token. |
+```sh
+npm run compare -- \
+  --pr=48b807591bc028df3a588b2ec15e69246b6fad67 \
+  --reviewed=6e4a3c2654294ca82a0602b5bcc6d7576eaa7030
+```
 
-## Read path and recovery
+| Setting | Default and behavior |
+|---|---|
+| `IGDB_CLIENT_ID` and `IGDB_CLIENT_SECRET` | Existing server credentials, required for live reads. |
+| `API_SECRET` | Same shared secret for both clients. Unset is open in local development and fails closed on Vercel. |
+| `VERCEL_ENV`, `CI` | Preview always simulates. Production on Vercel always uses the real transport. Elsewhere `CI=true` simulates by default. |
+| `CATALOG_METRICS` | Off. Set to `1` for sanitized event summaries. |
+| `CATALOG_L2` | Off. Set to `1` only after measuring regional cache behavior. |
+| `IGDB_COORDINATION` | `local` by default. `redis` requires a regional primary. Other nonempty values fail closed. |
+| `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` | Only for Redis mode. Use the HTTPS primary endpoint on upstash.io and a write-capable token. |
+| `CATALOG_LIVE` | Off. Local smoke opt-in only. Cannot bypass preview simulation. |
 
-1. Only a client or proxy hit avoids a Vercel invocation. Auth and OPTIONS
-   precede L1. api/lib/request.js shares jobs with independent subscribers.
-   The final departure aborts the upstream signal. A nine-second reader
-   deadline covers all series lookups, OAuth, admission, retries and bodies.
-   Jobs also have their own nine-second caps. One new reader cannot renew them.
-2. api/lib/cache.js uses two LRU budgets of 512 and 1,024 entries, 12 MiB of
-   serialized keys and values each. Measure heap separately. api/lib/details.js
-   joins overlapping requests per game. api/lib/catalogCache.js stores only
-   successful full detail rows with images or an explicit empty gallery.
-   The same schema, fetchedAt, freshUntil and hardUntil travel with the data.
-   Age starts conservatively before the fetch. L2 revalidates the row.
-   The 1,900,000-byte cap leaves headroom. Errors or a 150 ms SDK wait trigger
-   a 30 s bypass. The SDK has no per-operation cancellation hook. An outstanding
-   operation can finish later. Different processes may miss concurrently.
-   No distributed read lock or L2 for search and bulk imports. A 25-item
-   read and refill would take at least 25 reads and 25 writes for small records.
-3. Before any data permit, api/lib/igdb.js prepares OAuth once per process,
-   using expires_in with a 10 s margin. No OAuth token enters a catalog record.
-   A late 401 cannot discard a newer token. Track refresh frequency, since the
-   [IGDB FAQ](https://api-docs.igdb.com/#technical-related-faq) documents 25
-   active tokens and up to 60 days. Consider a private shared token and
-   refresh lock only if cold starts cause churn.
-4. api/lib/queue.js allows six interactive and two metadata waiters for
-   800 and 2,000 ms respectively. These are upper bounds. If even the
-   earliest projected slot misses the deadline, return backpressure early.
-   The transport also bounds work waiting
-   for tokens. The local scheduler allows up to eight active reads with
-   310 ms spacing. Metadata starts at most once per second and gets a turn
-   after three interactive starts when eligible. Interactive work can preempt
-   waiting imports. Retry rejected imports later. Local limits do not
-   guarantee the [shared 4/s and eight open limits](https://api-docs.igdb.com/#rate-limits).
-5. In redis mode, api/lib/permit.js makes one atomic acquisition attempt.
-   A single application-derived key holds at most seven 11 s leases,
-   the next start, import eligibility and pause. Server TIME determines
-   expiry. A 280 ms gap leaves 120 ms over four intervals. A grant taking
-   over 90 ms is discarded. Network arrival times can still differ.
-   Release only the owned UUID after reading or cancelling the body, even
-   after a 401. On a lost response the lease expires. A Redis call has a
-   400 ms cap. Check [EVAL](https://upstash.com/docs/redis/commands/scripting/eval),
-   [TIME](https://upstash.com/docs/redis/commands/server/time) and
-   [consistency](https://upstash.com/docs/redis/features/consistency) on the
-   actual regional service before enabling it. A primary failover or key
-   eviction can lose state. Avoid read replicas and eviction.
-6. On 429 honor Retry-After or start at two seconds with exponential backoff
-   and jitter. Release extends the global pause without shortening it.
-   No automatic replay. On Redis outage or unknown permission, serve eligible
-   cache data, pause imports and return explicit unavailability or the legacy
-   fallback. A failed release cannot guarantee propagation of the pause.
-   Keep the coordinator enabled during outages. Switch all deployments to
-   local mode only as a deliberate rollback with reduced traffic and monitoring.
+## From request to release
 
-## Quota planning
+1. OPTIONS and authentication run before catalog access. The router validates
+   fixed paths, filter grammar, ID lists and field selections. Existing
+   `?key=` and Bearer credentials work. CORS exposes both retry headers.
+2. Serve eligible L1 data, join an identical job or read the optional regional
+   detail entry. Each reader has one nine-second deadline including OAuth,
+   all admissions, any retry and the complete response body. The Web proxy
+   waits twelve seconds. Each job has its own cap. The final departing reader
+   aborts upstream work. Joining a batch never promotes all 25 games or
+   allocates another provider call.
+3. On a miss, share one OAuth refresh per process with a ten-second expiry
+   margin. A late 401 cannot discard a newer token. Every data retry after
+   401 needs fresh admission and a new lease. Normal operation permits one
+   such retry. OAuth has its own endpoint. Monitor refreshes and the
+   [provider's token limits](https://api-docs.igdb.com/#technical-related-faq).
+4. The queue checks pause, available capacity and earliest start. Each lane
+   allows up to 2,000 ms of waiting. Admission sheds work that cannot fit.
+   A queued search can pass an import. After three interactive starts the
+   oldest eligible lower-priority job gets a turn. Already running work
+   finishes. Background starts are at least one second apart.
+5. Local mode spaces starts by 310 ms with eight open slots **per process**.
+   Multiple processes have no shared guarantee. In Redis mode every attempt
+   first checks local spacing and then requests permission from the same
+   Twitch-application key. Keep all live deployments in one coordination
+   domain. The [IGDB limits](https://api-docs.igdb.com/#rate-limits) are
+   four requests per second and eight open requests for the application.
+6. Redis TIME drives 280 ms spacing, seven active leases and 11 s expiry.
+   Four gaps give 120 ms of drift margin. Discard grants taking over 90 ms.
+   Enforce a 400 ms limit per Redis REST call. A short occupied slot can
+   yield a staggered hint for an interactive reader with time left. Hints
+   are spaced by 320 ms plus 2–11 ms of local jitter. They reserve no lease.
+   Recheck capacity and shared backoff in a second atomic EVAL. A hint
+   never authorizes a send. No polling on capacity, 429, outages, secondary
+   reads or imports. Cancellation drops the local hold.
+7. Recheck local backoff, send the data POST, read or cancel the body and
+   release only the owned UUID. A 429 pauses new starts using seconds, an HTTP
+   date or exponential backoff from two seconds plus jitter. Release extends
+   a shared pause. Failed release leaves a lease to expire and trips a local
+   circuit. A lost release cannot guarantee global pause propagation.
+   No uncoordinated fallback bypasses a configured coordinator.
 
-Check team usage before rollout. [Hobby](https://vercel.com/docs/plans/hobby)
-and [pricing](https://vercel.com/docs/pricing) list separate monthly million
-invocation and CDN request allowances, 4 active CPU hours, 360 GB-hours,
-10 GB origin and 100 GB data transfer. Count preflights and failures.
-Verify region and [Fluid Compute](https://vercel.com/docs/functions/usage-and-pricing)
-with measured latency. Shared memory can still be billed during I/O.
-[Runtime Cache](https://vercel.com/docs/runtime-cache) has 1M read and
-200K write units of 8 KB and a 2 MB item limit. The API guards at 4 MB
-below the [4.5 MB response limit](https://vercel.com/docs/functions/limitations).
-Use smaller batches on large galleries.
+| Lane | Defaults | Waiting jobs | Jobs including OAuth and active reads |
+|---|---|---:|---:|
+| Interactive | List, search, details, overview | 6 | 14 |
+| Secondary | Gallery, series, similar, insight, single duration | 3 | 5 |
+| Background | Match and all batches, or `X-Gamenote-Work: import` | 2 | 3 |
 
-[Upstash Free](https://upstash.com/pricing/redis) lists 500K commands,
-250 MB and 10 GB bandwidth. Under [script billing](https://upstash.com/docs/redis/overall/billing),
-an accepted attempt costs four commands on acquisition and four on release
-(EVAL, TIME, GET, SET each time). A denial costs three. Late releases and
-retries count too. A single SET with expiry costs one but cannot cap slow
-bodies. Two denied attempts alone would cost six, so return Retry-After
-after the first. At 300K monthly invocations and 0.15 attempts per call,
-45K attempts cost 360K commands before denials. This already exceeds 70%.
-These are projections without a daily-user guarantee.
+The downgrade signal is optional. Old clients can issue ordinary searches
+during import. The server cannot distinguish those from a manual search.
+There is no per-user queue on the server. An API key bundled in a client
+is not an account identity.
 
-At projected 70% of any allowance, break down expensive routes, successful
-screens and import share. At 80%, cut background refresh and import frequency.
-If L2 pauses, expect more misses. If Redis runs out, keep the fail-closed
-path. For sustained IGDB pressure ask about an official increase or
-[data dumps](https://api-docs.igdb.com/#data-dumps). Multi-query allows
-[ten subqueries](https://api-docs.igdb.com/#multi-query) without implying
-a quota multiplier.
+## Cache correctness and costs
 
-The [IGDB FAQ](https://api-docs.igdb.com/#business-related-faq) encourages
-local caching. Treat 24 hours as an engineering ceiling. Confirm applicable
-[Twitch terms](https://legal.twitch.com/en/legal/developer-agreement/),
-permanent library rights and exceptions separately. Preserve user records.
-Before monetization review the repository license, [Vercel Hobby terms](https://vercel.com/legal/terms)
-and [IGDB partnership and attribution](https://api-docs.igdb.com/#partnership).
+Two L1 caches have independent budgets of 512 and 1,024 entries, each capped
+at 12 MiB of serialized keys and values. JS heap overhead varies. The hard
+expiry travels with each L2 value. Copying it does not extend its life.
+Only full detail rows with an array of screenshots enter L2, including an
+explicitly empty array. An omitted expansion can still serve the base game.
+A corrupted image never seeds a gallery. A validated absence is cached
+locally for two minutes. Transport failures, partial bodies, 206, invalid
+JSON and unrelated IDs cannot establish absence.
 
-## Local results
+A separate regional timestamp excludes older data for up to 24 h. It can
+force revalidation but cannot independently establish a 404. A positive
+older than a marker is ignored even if it finishes writing later. A newer
+positive survives an older marker. A small regional miss takes one read.
+A hit or stale local candidate also checks the marker, typically two reads
+total. Imports with all IDs present skip L2 completely. A 25-game test measured zero
+regional operations for all hits and 25 marker writes for all confirmed
+misses, limited to four concurrent SDK calls. Large missing sets can cost
+more than expected. No per-ID L2 fill runs for every import.
 
-Node 22.24.0, local-mode comparison after 612fbc5 with the script committed
-in ed7cf34. Redis and clean-install tests include the grant timing change in
-ed7cf34. All 48 offline tests passed. The two-process L2 test transfers a shared fixture
-snapshot to a child through the real CommonJS SDK context. The child made
-no network calls. It does not measure Vercel hit rates. A small successful
-second-process hit models one read unit for one avoided POST plus one
-initial write. Reconcile estimates with Usage including actual serialized size.
+The SDK has no abort hook. Stop waiting after 150 ms, bypass L2 for 30 s
+on failure and expect late operations to be possible. Cache values are
+capped at 1,900,000 bytes. Regional storage offers no atomic cross-key
+ordering. Eviction, independent regions, clock skew and a hot L1 in another
+process can delay invalidation. An L1 hit never consults Redis or L2. Never
+use a catalog miss to remove a saved game or overwrite notes or playtime.
 
-The comparison uses one process, one warm-up detail per version, 20 ms mock
-data responses, no OAuth delay, six distinct games per client with one
-screenshot, then six repeats. Screens start two seconds apart. Each run
-covers expansion, empty series and both fallback queries twice. Web waits
-for detail then starts gallery and series. Mobile starts all three together.
-Overview defers series. Each sample measures the whole simulated sequence.
-Times are milliseconds rounded to integers. With six samples p95 and p99
-both reflect the slowest screen.
+## Measurements and trade-offs
 
-| Version and client | HTTP successes per pass | Cold POSTs per scenario | Cold p50 / p95 / p99 | Warm p50 / p95 / p99 | Cold pre-send p95 | JSON bytes per pass |
-|---|---:|---|---|---|---:|---:|
-| PR web | 18 | 2 / 3 / 4 | 723 / 1076 / 1076 | 0 / 0 / 0 | 331 | 3084 |
-| PR mobile | 18 | 3 / 4 / 5 | 1074 / 1426 / 1426 | 0 / 0 / 0 | 702 | 3084 |
-| Candidate web | 18 | 2 / 3 / 4 | 644 / 955 / 955 | 1 / 1 / 1 | 290 | 3084 |
-| Candidate mobile | 18 | 2 / 3 / 4 | 643 / 955 / 955 | 1 / 1 / 1 | 602 | 3084 |
-| Overview | 6 | 1 / 1 / 1 | 22 / 22 / 22 | 0 / 0 / 0 | 1 | 2832 |
+Local fixtures on Node 22.24.0, Redis 8.0.2 and a simulated IGDB. The
+reviewed branch passed its original 48 tests. The corrected suite adds
+regressions for the above findings. Existing burst assertions now reflect
+a longer foreground window and one fair turn for the first import.
+The duration assertion also verifies the internal background classification.
 
-Every warm pass made zero POSTs. Cold peak concurrency was one with these
-short responses. No screen requests were rejected. Pre-send time includes
-routing and admission since request start or the last provider response.
-Actual cumulative queue p95 from the new API was 868 ms web, 891 ms mobile
-and 0 ms overview. A series can wait in multiple queues. No provider 429
-was injected in the screen comparison.
+A separate comparison of router status and JSON used successful, missing
+and failing data with key, Bearer, unauthenticated and OPTIONS requests.
+All 72 combinations on the six original routes matched main. All 156 on
+13 routes matched the reviewed candidate. Four additional malformed-image
+cases matched main, including a valid legacy game where the reviewed
+candidate returned 404. These samples cover representative requests.
+Parameter validation and additive CORS and fallback headers are intentional.
 
-- Four serial batches of 25 known games yielded four successes, four POSTs,
-  48,848 bytes, p50/95/99 of 1000/1002/1002 ms and queue p95 of 978 ms.
-  This excludes series. Refreshing each series can add 100 client requests
-  and up to 300 provider reads. Unknown titles cost extra.
+### One process and a 20 ms mock provider
 
-### Twenty searches and ten simultaneous imports
+Six cold screens and six repeats per client, two seconds apart. No OAuth
+delay. Web requests detail before gallery and series. Mobile starts all
+three together. Overview defers series. Each pass covers a direct expansion,
+an empty series and both fallback queries twice. Each p95 and p99 is the
+slowest of six samples. Times are milliseconds. These are local samples,
+without mobile radio, Netlify, Vercel cold starts or production load.
 
-Each account starts with four batches of 25 distinct games. The first
-experiment keeps the four synchronized rounds and fixed account order.
-There is one outstanding batch per account. Failed batches stay at the
-front of each list. A second experiment resumes only remaining IDs, rotating
-through the lists one batch at a time. It also simulates explicit confirmation
-of the remaining searches. No automatic retries or account scheduler were
-added to the API. Real clients must implement pacing and respect Retry-After.
+| Screen | Cold data POSTs per scenario | Cold p50 / p95 / p99 | Warm p50 / p95 / p99 | Response bytes per pass |
+|---|---|---|---|---:|
+| Original PR Web | 2 / 3 / 4 | 721 / 1074 / 1074 | 0 / 1 / 1 | 3,084 |
+| Reviewed Web | 2 / 3 / 4 | 643 / 953 / 953 | 1 / 2 / 2 | 3,084 |
+| Fixed Web | 2 / 3 / 4 | 644 / 993 / 993 | 2 / 3 / 3 | 3,084 |
+| Original PR Mobile | 3 / 4 / 5 | 1072 / 1423 / 1423 | 0 / 1 / 1 | 3,084 |
+| Reviewed Mobile | 2 / 3 / 4 | 643 / 953 / 953 | 1 / 1 / 1 | 3,084 |
+| Fixed Mobile | 2 / 3 / 4 | 642 / 954 / 954 | 0 / 1 / 1 | 3,084 |
+| Reviewed overview | 1 | 21 / 23 / 23 | 1 / 3 / 3 | 2,832 |
+| Fixed overview | 1 | 21 / 22 / 22 | 0 / 1 / 1 | 2,832 |
 
-| Local phase | HTTP | Successful searches / batches | Fallbacks / 503 | POSTs | p50 / p95 / p99 ms | Queue p95 ms |
-|---|---:|---|---|---:|---|---:|
-| Synchronized | 60 | 3 / 8 | 17 / 32 | 11 | 18 / 1025 / 1976 | 1001 |
-| Paced resume | 49 | 17 / 32 | 0 / 0 | 49 | 690 / 1002 / 1003 | 979 |
+All repeat passes made zero data POSTs. No screen requests were rejected.
+The six cold Mobile screens used 18 data POSTs versus 24 on the original PR.
+This saving already existed in the reviewed candidate. The new work targets
+overload and correctness. A hundred known IDs in four serial metadata batches
+used four data POSTs and 48,848 response bytes. Their p50/p95/p99 were
+1,001/1,002/1,002 ms. Additional matching, series and unknown titles cost extra.
 
-The first 800 ms can fit starts at 0, 310 and 620 ms. Search fallback
-responses still carry HTTP 200. Only two accounts got through in the
-synchronized burst. The same 49 of 60 requests were shed as before the
-review. Queue p95 fell from 1939 to 1001 ms. This includes fast rejections.
-Successful search and batch p95 were 664 and 1976 ms respectively. The
-burst returned 100,720 bytes and left 800 games. Do not equate admission
-control with adequate capacity for synchronized imports.
+### Search during imports
 
-The paced phase took 31.364 s and returned 394,932 bytes. Its successful
-search and batch p95 were 311 and 1002 ms. Both phases peaked at one open
-provider request. All ten accounts finished across the two phases. The
-harness checks that all 1,000 IDs were returned exactly once, in requested
-order within each batch. Independent users may still collide. This models
-an orderly resumption and does not guarantee fairness between accounts.
+With twenty cold searches, one immediately available slot and 310 ms between
+starts, the no-import model gives the following. The real queue test also
+confirms the chosen setting. Longer waiting increases successful latency.
 
-The deterministic comparison schedules 400 arrivals 275 ms apart, an 800 ms
-queue and 0–89 ms receiver jitter. Command projections assume one successful
-acquisition and release per start. Local queue rejections cost zero commands.
+| Admission window | Useful / 20 | Fallbacks | Useful p50 / p95 / p99 in ms |
+|---|---:|---:|---|
+| 800 ms | 3 | 17 | 330 / 640 / 640 |
+| 1,500 ms | 5 | 15 | 640 / 1260 / 1260 |
+| 2,000 ms | 7 | 13 | 950 / 1880 / 1880 |
 
-| Policy | Starts/s | Wait p95 ms | Rejected | Peak in 1 s | Modeled commands |
+For a single search arriving 55 ms after three cold background calls, the
+reviewed candidate succeeded after metadata and failed after match, batch
+or durations. The correction succeeded in all four cases and after
+explicitly downgraded import searches.
+
+The synchronized comparison sends searches first and runs four rounds
+for ten accounts. A synthetic HTTP 200 counts as a rejection. Each useful
+batch has 25 distinct IDs. The slower tail is the cost of allowing later
+foreground work through. The initial burst favors searches over one batch.
+
+| 60 requests | Search successes / fallbacks | Batches / 503 | Data POSTs | Rejected | Search p95 | Batch p95 | Remaining IDs |
+|---|---|---|---:|---:|---:|---:|---:|
+| Reviewed | 3 / 17 | 8 / 32 | 11 | 49 | 656 ms | 1,962 ms | 800 |
+| Fixed | 6 / 14 | 7 / 33 | 13 | 47 | 1,893 ms | 1,026 ms | 825 |
+
+Two accounts started in each burst. Two finished on the reviewed candidate,
+one on the correction. With centrally paced resumption all ten accounts
+finished in both runs. The reviewed run needed 49 further requests in 31.37 s.
+The corrected run needed 47 in 32.37 s. No further rejections or duplicates.
+This experiment assumes a central scheduler and explicit retry of searches.
+
+`test/pressure.test.js` separately models ten **independent** accounts with
+one active batch each, their own Retry-After plus deterministic jitter,
+and no replay of rejected searches. The second group starts 60 ms later.
+A cold overview three seconds into the run took 20 ms. Times below are
+virtual. The 1/5/10 second columns show useful searches / batches.
+
+| Start order | 1 s | 5 s | 10 s | Search p50 / p95 / p99 ms | Fallbacks / batch denials | Last account's first batch | All 1,000 IDs |
+|---|---|---|---|---|---|---:|---:|
+| Search only | 4 / 0 | 7 / 0 | 7 / 0 | 950 / 1880 / 1880 | 13 / 0 | — | — |
+| Search first | 3 / 1 | 6 / 4 | 6 / 9 | 640 / 1880 / 1880 | 14 / 64 | 36.39 s | 40.39 s |
+| Import first | 3 / 1 | 5 / 5 | 5 / 10 | 890 / 1820 / 1820 | 15 / 63 | 35.39 s | 39.39 s |
+
+At ten seconds, 3 and 4 accounts had started respectively, one had finished
+and 775 or 750 IDs remained. Both completed all 40 batches with zero missing
+or duplicate IDs. Foreground protection cannot ensure equal progress per
+account. Retry traffic and the last account's wait still matter.
+
+### Four processes and real Lua
+
+The local receiver tracked arrival and response completion with short and
+2.9 s bodies. The fast phase used 15 arrivals, about 3.16/s before and
+3.17/s after. Both runs saw a peak of four starts per sliding second and
+seven open bodies. Each mixed run produced 32 arrivals and nine denials
+including a late grant. Command cost rose from 292 to 336 in this run,
+including an abandoned lease. Contention can consume extra commands
+without improving every workload. The test also checks shared 429,
+recovery, ownership, a crashed worker and lease expiry.
+
+In six synchronized rounds, process A began cold metadata and three other
+processes searched 60 ms later. The same loopback test against the reviewed
+source had zero useful searches. Server `INFO commandstats` independently
+verified the worker's EVAL, TIME, GET and SET totals.
+
+| Version | Batches | Useful searches | Search fallbacks | Commands | Commands per useful result |
 |---|---:|---:|---:|---:|---:|
-| 350 ms | 2.86 | 800 | 84 | 3 | 2528 |
-| 310 ms | 3.23 | 790 | 43 | 4 | 2856 |
-| 280 ms | 3.57 | 785 | 5 | 4 | 3160 |
-| Four starts per rolling 1120 ms | 3.57 | 785 | 5 | 4 | 3160 |
+| Reviewed | 6/6 | 0/18 | 18 | 102 | 17 |
+| Fixed | 6/6 | 18/18 | 0 | 264 | 11 |
 
-Choose even 280 ms global spacing for the same modeled throughput with one
-timestamp. Keep 310 ms locally for the original minimum spacing test and
-additional margin when no shared enforcement exists. Four independent Node
-workers ran the actual Lua through redis-cli with mocked REST delivery and a
-real loopback receiver. A fifth worker exited holding a lease. Its ID expired.
-The test exercised a delayed grant, unrelated releases, import eligibility,
-pause extension, starts across second boundaries and bodies held 2.9 seconds.
-The Node 22 run received 32 sends with nine rejected or late requests, peak
-four per sliding second and seven open. Script accounting including the
-lost lease was 292 commands excluding setup and diagnostic probes. The fast
-phase delivered 15 of 16 at 3.15 starts/s. The 295 ms generator interval,
-CLI overhead and a missed slot left this below 3.5/s. Keep the safety margin
-until regional round-trip and arrival jitter are known. Neither simulation
-establishes production latency or capacity. A separate 429 probe after
-the measured load confirmed that a second process made no HTTP attempt
-during the pause, then succeeded after expiry. No active leases remained.
+Each round must produce at least one useful search with no limit breach.
+This is a synchronized local test, without real REST or Internet variance.
+The deterministic delay tests accept grants at 60 and 90 ms, reject and
+release at 110 ms, and stop waiting at 400 ms. They do not measure Vercel
+to Upstash p95 or p99.
 
-## Adoption after the owner's push
+## Free-plan planning
 
-Existing clients immediately benefit from shared reads, match reuse,
-bounded work and reduced redundant gallery loads on one instance.
-Their number of HTTP requests does not change until client adoption.
+Verify current [Upstash Free allowances](https://upstash.com/pricing/redis)
+and [script billing](https://upstash.com/docs/redis/overall/billing) before
+enabling Redis. Planning values are 500,000 commands, 250 MB and 10 GB of
+bandwidth. Reserve 20%, leaving 400,000 commands for all consumers.
+A grant or release costs four commands. A plain denial costs three.
+A hint costs four, followed by at most one more acquisition. A timed-out
+command is counted conservatively as four with an uncertainty flag.
 
-- Web: in netlify/functions/lib/_appApi.js allow explicit paths and per-route
-  parameters. The current allowlist omits ids and include. Validate ids with
-  the API grammar through 274 characters or split batches. Keep other values
-  within 250. Normalize parameter order without secrets. Keep result order.
-  Skip fallback responses in the existing 200-entry five-minute cache.
-  Forward status, fallback and Retry-After through netlify/functions/app-api.js
-  and src/services/appApi.js. Its 12 s timeout must exceed the API deadline.
-  Add getOverview in src/services/gamesApi.js for ApiGameDetails.vue,
-  SharedGameView.vue and PublicLibrary.vue. Load series near its section.
-  Keep explicit confirmation in AddGame.vue. Page count may stop at 20.
-  A future optional hasMore contract could fetch an extra row.
-- Mobile: extend Gamenote/services/gamesApi.ts shared reads and the current
-  roughly 12-entry, 15 s detail cache to CatalogPreview.tsx,
-  app/(tabs)/search/rawg-details.tsx and CatalogAdd.tsx. Cancel only on last
-  departure. Preserve ID validation, gallery persistence and content settings.
-  Retain 400 ms debounce, cancel superseded searches and offer manual short
-  searches. Keep services/igdbApi.ts credentials and caches separate.
-  Distinguish unloaded series from confirmed empty and finish required data
-  for offline saves. Never replace valid data after failure.
-- Both: avoid automatic three-route fallback on congestion. Library search,
-  status, statistics, backlog choice, hours and trophies need no catalog calls.
-  A bundled key is not a user identity. Enforce large imports on a verified
-  proxy session. Check shared Netlify egress before considering IP rules.
-- In importerMetadata.js and Importers.vue deduplicate known IDs, start at
-  ten per batch and increase to 25 after checking time and size. Run one
-  active batch per user with progress, pause and account-local remaining IDs.
-  After 429 or 503 wait for Retry-After plus jitter, limit retries and resume
-  when reopened. Skip saved games and preserve notes, ratings, groups and
-  manual matches. Keep title matching, full and base search and user selection
-  for PSN and ambiguous editions. SteamImporter.vue has AppIDs. IGDB
-  [external games](https://api-docs.igdb.com/#external-game) uses string uid.
-  No Steam route until source and mapping accuracy are verified for base
-  games, DLC, remasters, bundles and duplicate mappings.
+| Situation | Commands | At 45,000 such events | Capacity at 400,000 |
+|---|---:|---:|---:|
+| Cache hit or local rejection before Redis | 0 | 0 | Other limits apply |
+| Successful grant and release | 8 | 360,000 | 50,000 |
+| One plain denial per success | 11 | 495,000 | 36,363 |
+| Three plain denials per success | 17 | 765,000 | 23,529 |
+| One hint then success | 12 | 540,000 | 33,333 |
+| Hint then denial | 7 | 315,000 | No useful response |
+| Late grant and release | 8 | 360,000 | No useful response |
+| 401 followed by success, no denials | 16 | 720,000 | 25,000 |
 
-## Owner rollout and rollback
+The denial rows for successful traffic assume 45,000 granted data attempts
+plus the stated denials. One overview costs 8 commands when cold and
+uncontended, a three-request screen with 2–4 data reads costs 16–32, and
+four metadata batches for 100 known games cost 32. One denial per success
+already exceeds the reserve. Count all other applications, retries, failed
+releases, outbound bytes and the Lua script payload. On overload pause
+background work. Keep Redis fail-closed. Never rotate keys to evade quotas.
 
-1. After push check fresh CI, public rewrite, authentication including old
-   key and Bearer, OPTIONS, health, old web, Netlify, mobile and saving.
-   Validate CommonJS getCache on preview. The local CLI lacked downloaded
-   project settings. No remote build, real smoke, managed cache, live Redis,
-   provider quota, device or deployed client test was performed here.
-2. With known spare quota run a small authorized live smoke and compare
-   actual JSON, rating fields, platform names, gallery and series. Verify
-   regional SDK expiry and primary Lua TIME before enabling options.
-   Start on one measured region. Coordinate all live instances before scale.
-   Enable L2 for details separately. Roll out overview then metadata by client.
-3. Aggregate CATALOG_METRICS for at least seven days including peak hour
-   and a real import. Group by route template, client/version and status.
-   Unknown clients stay separate. Use the random request ID only for short
-   correlation. Do not retain URL, title, tokens or library contents.
-   Measure bytes, queueMs, igdbMs, attempts, refreshes, cache, fallback,
-   rejected, throttled, failures, readUnits, writeUnits and redisCommands.
-   Shared work is attributed to the initiating request. Counters estimate
-   cost, especially during errors. Compare Usage and Upstash counters per
-   successful display, search and 100 imported games. Compare L2 hits and
-   units per avoided POST against a comparable disabled interval.
-4. Track device tap-to-usable time and save failures independently for web
-   and mobile. Targets are one overview HTTP and at most one cold data POST
-   before retries, hit p95 under 150 ms, uncongested cold interactive p95
-   under 1.5 s and provider 429 below 0.1% of attempts. Report rejected
-   traffic and synthetic empties separately from successful latency.
-5. Stop immediately for contract regressions. For comparable p95 growth over
-   20%, investigate cache, queue and permit times and roll back if sustained.
-   Disable unproductive L2, pause imports or return clients to prior paths
-   through a controlled release. For a failed deployment restore the last
-   known-good deployment and environment, or revert dependent commits newest
-   first on a review branch. Do not roll back to the uncorrected snapshot.
-   No database or library rollback is required. No UI, account service,
-   migration, background refresh, framework change or schema generator ships.
+For [Vercel Hobby](https://vercel.com/docs/plans/hobby), the following
+monthly illustration assumes 300,000 requests including failures and
+preflights, one invocation each, a 15% data-attempt ratio, 5 ms active CPU,
+2 GB for 0.4 s per invocation, 20 KB combined origin traffic per request
+and 18 KB outbound. It is an estimate, **not** measured usage.
+
+| Meter | Example | Planning allowance |
+|---|---:|---:|
+| Function invocations and CDN requests | 300,000 each | 1 million each |
+| Active CPU | 0.42 h | 4 h |
+| Memory | 66.7 GB-hours before sharing | 360 GB-hours |
+| Origin / transfer | 6 GB / 5.4 GB | 10 GB / 100 GB |
+| L2, 60,000 hits of 10 KiB, 10,000 misses, 10,000 fills and 1,000 markers | 190,000 read units / 21,000 write units | 1 million / 200,000 |
+
+[Runtime Cache](https://vercel.com/docs/runtime-cache) bills 8 KB units.
+For the example each hit reads two units plus a marker lookup. Each fill
+writes two units. Header size, deployment geography, shared memory and
+[Fluid Compute](https://vercel.com/docs/functions/usage-and-pricing) can
+change actual bills. Only upstream client or proxy hits avoid invocations.
+A 4,000,000-byte JSON guard stays below the normal
+[4.5 MB function response limit](https://vercel.com/docs/functions/limitations).
+Review projected usage at 70% and reduce background work when utilization reaches 80%.
+Check [Hobby terms](https://vercel.com/legal/terms),
+[Twitch terms](https://legal.twitch.com/en/legal/developer-agreement/) and
+[IGDB attribution](https://api-docs.igdb.com/#partnership) separately.
+The 24 h ceiling is an engineering choice.
+
+## Client work still to ship
+
+Neither patch changes a deployed client. Both were applied to isolated
+copies and checked against the named revisions. Use each patch only in its
+corresponding client repository. No API dependency is added by the tests.
+
+| Patch | Base | What it does | Tests on isolated sources |
+|---|---|---|---|
+| [Web](integration/web.patch) | `2637d8a` | Netlify skips legacy fallbacks, returns a temporary error with Retry-After, retains genuine empty pages and tags shared import calls. AddGame retains results and offers manual retry. | 41 importer tests and the added proxy test passed. |
+| [Mobile](integration/mobile.patch) | `b04aa3c` | Hosted search distinguishes a temporary page, keeps the previous labelled list within the current scope and gates the existing retry button. | 18 cloud game tests and the added search test passed. |
+
+After applying a patch to the corresponding client, run the focused tests
+from the Web root or the Mobile `Gamenote` directory respectively.
+
+```sh
+node --test tests/app/catalog-fallback.test.cjs tests/importers/importers.test.js
+node --test tests/catalogFallback.test.cjs tests/cloudGames.test.cjs
+```
+
+An additional isolated check ran the Vue component setup and the React
+search component with mocked platform bindings. Both lost previous results
+on the old source. Patched versions retained the list on fallback, waited
+for the retry delay, displayed the next success and then accepted a real
+empty result. This does not establish a deployed Netlify or device result.
+
+New endpoint adoption is separate. Web must allowlist the new paths and the
+`ids` and `include` parameters in Netlify. Accept up to 274 characters for
+IDs and 250 for other values. Mobile local IGDB credentials and caches stay
+separate. Load overview for the first screen and series lazily. Preserve
+content filtering, local saves, notes, ratings, hours, groups and manual
+matches. Never turn a temporary gallery response into a destructive update.
+
+The import simulation uses known IGDB IDs. Existing title-based imports
+still need matching and sometimes full or base-title searches. Deduplicate
+IDs, start at ten and grow to 25 after checking size. Limit concurrency to
+one batch per account. Resume unfinished IDs with bounded retries and
+jitter. Leave ambiguous editions for user selection. A Steam AppID is a
+different identifier. Client patches do not implement a new import system.
+
+## Manual credential check
+
+**No real Twitch or IGDB request was made for this review.** Never use this
+flow to measure throughput, spare quota or retry behavior. Skip the entire
+live check when the shared application's headroom is unknown, during an
+import, after throttling or during an incident. Never run from a deployment
+or CI. Run only with explicit authorization and known spare capacity.
+
+The optional local command is `CATALOG_LIVE=1 npm run smoke -- --live`.
+It checks both opt-ins before reading local credentials. Shell values take
+precedence over the three supported keys in the local environment file.
+No Redis, regional cache, user database, production application route or
+other host is contacted. Only HTTPS POSTs to Twitch OAuth and IGDB games
+and game_time_to_beats are permitted. Redirects are rejected.
+
+One local process exercises up to 13 routes. A dated local receipt in the
+temporary directory blocks accidental restarts on the same UTC day. It
+does not coordinate different machines or days. **Never restart a run to
+reset the budget.** Across the task allow at most one OAuth and 12 physical
+data attempts, one at a time, waiting at least five seconds after reading
+the previous body. The transport stops before a call that cannot fit the
+route deadline. It stops on a three-second network timeout, the first
+unexpected status, malformed data or fallback. No automatic 401 recovery.
+The final series lookup can require more work than the deadline permits.
+A missing duration is valid when the batch agrees. A local cache hit
+does not independently verify provider fields.
+
+## Rollout, measurement and recovery
+
+1. Check the actual PR head, CI, preview rewrite, auth, CORS and all routes.
+   Exercise existing Web and Mobile saves on test data. Preview data is
+   simulated. Validate the deployed proxy and device behavior separately.
+   Confirm the API secret is set. This change requires no new production
+   variables for the default mode.
+2. Keep L2 off until preview SDK expiry, marker reads, regional consistency
+   and actual 8 KB units are understood. Measure its avoided data reads
+   against costs over comparable periods. Disable it if unproductive.
+3. Before enabling Redis, verify primary [EVAL](https://upstash.com/docs/redis/commands/scripting/eval),
+   [TIME](https://upstash.com/docs/redis/commands/server/time), eviction,
+   failover and [consistency](https://upstash.com/docs/redis/features/consistency).
+   Measure cold and warm REST p95 and p99 separately from the intended
+   Vercel region using a dedicated test keyspace and no live IGDB traffic.
+   Investigate tail latency near 90 ms. Do not weaken the cutoff or enable
+   coordination when quota or latency lacks margin.
+4. Aggregate `CATALOG_METRICS` per route, client version and status during
+   normal traffic and an import. Compare cache hits, attempts, refreshes,
+   queue and provider latency, fallback, rejection, throttling, bytes,
+   `readUnits`, `writeUnits`, `redisCommands`, `redisHints`, `redisDenied`,
+   `lateGrants` and `redisCostEstimated` against platform usage. Shared work
+   belongs to the initiating request. Logs are estimates. Keep titles,
+   tokens, account content and full URLs out of telemetry.
+5. Stop on any legacy contract or save regression. Pause imports and restore
+   the last known-good deployment and its matching settings. Roll clients
+   back to their previous paths if needed. Avoid mixing local and Redis
+   deployments using the same key. No database or library rollback is needed.

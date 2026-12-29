@@ -28,6 +28,11 @@ credentials out of URLs. Set `API_SECRET` on Vercel. Without it, local developme
 - **Both** can render the existing game page first. Load optional sections on
   demand and skip an unavailable section without discarding the base details.
 
+The [Web](integration/web.patch) and [Mobile](integration/mobile.patch)
+proposals are separate client changes. They preserve previous results during
+a temporary search failure. The deployed apps do not acquire that behavior
+by updating this API alone.
+
 ## Completion time
 
 `GET /api/games/:id/time-to-beat` returns the following shape. Values here
@@ -202,7 +207,11 @@ rating. Missing descriptions and website use empty strings. An empty gallery
 returns count 0 and an empty array. An omitted expansion can reuse a fresh
 gallery or display as empty without establishing a cached absence.
 Legacy details can still cache the game alone for six hours. A malformed
-image fails the combined read. Preserve saved images on empty or failed refresh until verified.
+image fails the combined read with 502. A legacy reader of the same valid
+game still gets its normal 200 body. No incomplete gallery is cached.
+If any expansion in a batch is malformed, the batch fails without publishing
+partial results or missing IDs. Preserve saved images on empty or failed
+refresh until verified.
 
 - `/games/:id/game-series` returns the same card shape as similar games,
   sorted newest first with unknown dates last. The expanded list can include
@@ -268,6 +277,20 @@ detail and optional records are cached locally for two minutes. Failed reads
 never supply negative entries. A successful empty search or series is a page.
 Freshness expires before the hard limit to allow stale data during failures.
 
+## Priority and recovery
+
+| Class | Default calls | Scheduling |
+|---|---|---|
+| Interactive | List and search, details, overview | First choice for cold reads |
+| Secondary | Screenshots, series, similar, insights, single duration | Fills available slots and shares fair turns |
+| Background | Match, metadata, batch, durations, explicitly tagged imports | At most one start per second in the coordination scope |
+
+An importer can send `X-Gamenote-Work: import` on shared routes for the
+entire lookup, including title search and details. It only lowers priority.
+Other values do nothing. Old untagged imports on the same route as a person
+searching are indistinguishable. A reader joining a running request shares
+its result and original priority. No extra call is made to raise priority.
+
 OPTIONS returns 204 without credentials. Send an optional `X-Gamenote-Client`
 such as `web/1.2.3` or `mobile/2.0`. JSON responses are private, no-store.
 Legacy synthetic responses carry `X-Gamenote-Fallback: 1`. Never save or proxy-cache
@@ -285,5 +308,13 @@ a detail string such as `{"detail":"Catalog temporarily unavailable"}`.
 | 503 | Admission rejected, coordinator or provider unavailable, or missing server configuration |
 | 504 | Deadline expired |
 
-Honor `Retry-After` in seconds when provided. Keep prior data on errors.
+Check the exposed `X-Gamenote-Fallback` header before checking status or
+saving a response. On a marked response, keep the previous results and
+offer a retry. Honor `Retry-After` in seconds when provided. An unmarked
+successful empty page is valid. In a library import, pause only unfinished
+work and add small client jitter after the requested delay. Do not write
+absences, replace saved galleries or clear user data on transport failure.
+The Web proposal converts a legacy fallback to a temporary error at the
+Netlify boundary and forwards the retry delay. Direct API callers retain
+the documented status and JSON.
 See [operations](OPERATIONS.md) for configuration, verification and rollout.
