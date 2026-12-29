@@ -17,16 +17,27 @@ const active = new Map();
 const regional = require('./catalogCache');
 const { freshMs, hardMs } = regional;
 
+function validShots(shots) {
+  return Array.isArray(shots) && shots.every(s => Number.isSafeInteger(s?.id) && s.id > 0 &&
+    typeof s.image_id === 'string' && /^[\w-]+$/.test(s.image_id));
+}
+
 function gallery(shots) {
-  if (!Array.isArray(shots) || shots.some(s => !Number.isSafeInteger(s?.id) || s.id <= 0 ||
-    typeof s.image_id !== 'string' || !/^[\w-]+$/.test(s.image_id))) throw failure(502);
+  if (!validShots(shots)) throw failure(502);
   return { count: shots.length, results: shots.map(s => ({ id: s.id, image: screenshot(s.image_id) })) };
 }
 
+// A shared read may have legacy and strict readers. Only the latter require
+// a valid expansion. Never publish the internal null sentinel to clients.
 function overview(row) {
-  if (row.screenshots === null) throw failure(502);
   if (typeof row.name !== 'string' || !row.name.trim()) throw failure(502);
-  return { game: toDetails(row), screenshots: gallery(row.screenshots ?? []) };
+  const shots = row.screenshots === undefined ? [] : row.screenshots;
+  return { game: toDetails(row), screenshots: validShots(shots) ? gallery(shots) : null };
+}
+
+function requireGallery(result) {
+  if (!result.screenshots) throw failure(502);
+  return result;
 }
 
 function publish(id, result, fetchedAt) {
@@ -40,27 +51,36 @@ function publish(id, result, fetchedAt) {
   return result;
 }
 
+function discardOlder(id, fetchedAt) {
+  for (const prefix of ['details:', 'gameOnly:', 'shots:']) {
+    const key = prefix + id;
+    if (cache.record(key)?.fetchedAt <= fetchedAt) cache.remove(key);
+  }
+}
+
 function rememberMissing(id, fetchedAt) {
-  cache.remove('gameOnly:' + id);
+  discardOlder(id, fetchedAt);
   cache.set('details:' + id, false, 120000, 120000, fetchedAt);
-  cache.remove('shots:' + id);
+  return regional.invalidate(id, fetchedAt);
 }
 
 function storeResult(row, result, fetchedAt) {
-  if (Array.isArray(row.screenshots)) return publish(row.id, result, fetchedAt);
+  if (result.screenshots && Array.isArray(row.screenshots)) return publish(row.id, result, fetchedAt);
   // Missing expansions are common. Reuse just the legacy game, without making
   // an empty gallery authoritative for overview, imports or standalone reads.
   cache.set('gameOnly:' + row.id, result.game, freshMs, freshMs, fetchedAt);
+  if (!result.screenshots) return result;
   const known = cache.get('shots:' + row.id);
   return known ? { ...result, screenshots: known } : result;
 }
 
 async function load(id) {
   const key = 'details:' + id;
-  const entry = await regional.read(id, overview);
+  const entry = await regional.read(id, row => requireGallery(overview(row)), cache.record(key)?.fetchedAt);
+  if (entry?.invalidatedAt) discardOlder(id, entry.invalidatedAt);
   signal().throwIfAborted();
   const localGame = cache.record('gameOnly:' + id);
-  if (entry && (!localGame || entry.fetchedAt > localGame.fetchedAt)) {
+  if (entry?.value && (!localGame || entry.fetchedAt > localGame.fetchedAt)) {
     publish(id, entry.value, entry.fetchedAt);
     const value = cache.get(key);
     if (value) {
@@ -73,13 +93,13 @@ async function load(id) {
     const rows = await igdb.post('games', `fields ${DETAIL_FIELDS}; where id = ${id}; limit 1;`);
     signal().throwIfAborted();
     if (!rows.length) {
-      rememberMissing(id, fetchedAt);
+      await rememberMissing(id, fetchedAt);
       return null;
     }
     if (rows.length !== 1 || rows[0].id !== id) throw failure(502);
     const row = rows[0];
     const result = storeResult(row, overview(row), fetchedAt);
-    if (Array.isArray(row.screenshots)) await regional.write(id, row, fetchedAt);
+    if (result.screenshots && Array.isArray(row.screenshots)) await regional.write(id, row, fetchedAt);
     return result;
   } catch (error) {
     const stale = cache.stale(key);
@@ -88,7 +108,7 @@ async function load(id) {
   }
 }
 
-// Bulk imports skip regional I/O. Map every row before publishing anything.
+// Imports skip regional reads and positive writes. Invalidate confirmed misses only.
 // A 206, invalid JSON or a failed read is already rejected by the transport.
 async function loadBatch(ids) {
   const fetchedAt = Date.now();
@@ -112,16 +132,24 @@ async function loadBatch(ids) {
     if (!expected.delete(row?.id)) throw failure(502);
     found.set(row.id, overview(row));
   }
+  // Keep valid base data available to joined legacy readers, but reject
+  // the whole corrupt batch before writing any positives or negatives.
+  if ([...found.values()].some(item => !item.screenshots)) return found;
   for (const row of rows) {
     found.set(row.id, storeResult(row, found.get(row.id), fetchedAt));
   }
-  for (const id of expected) rememberMissing(id, fetchedAt);
+  // The request limit bounds the work to 25 IDs. Keep SDK concurrency low.
+  const absent = [...expected];
+  for (let i = 0; i < absent.length; i += 4) {
+    signal().throwIfAborted();
+    await Promise.all(absent.slice(i, i + 4).map(id => rememberMissing(id, fetchedAt)));
+  }
   return found;
 }
 
 /** Each active ID points to a join function for its owning query.
  * Join each distinct query once, then project only the requested IDs. */
-async function readMany(ids, batch) {
+async function readMany(ids, batch, legacy = false) {
   const found = new Map();
   const joins = new Set();
   const missing = [];
@@ -153,13 +181,17 @@ async function readMany(ids, batch) {
   // At most 25 queries, all but one already running.
   const groups = await Promise.all([...joins].map(join => join()));
   for (const group of groups) {
-    for (const [id, value] of group) found.set(id, value);
+    for (const [id, value] of group) {
+      // Validate the entire source batch even for a reader of only a subset.
+      if (value && !legacy) requireGallery(value);
+      found.set(id, value);
+    }
   }
   return found;
 }
 
-async function read(id) {
-  return (await readMany([id], false)).get(id);
+async function read(id, legacy) {
+  return (await readMany([id], false, legacy)).get(id);
 }
 
 async function handleMetadata(req, res) {
@@ -186,7 +218,7 @@ async function handleGame(res, id, combined) {
     if (game) return sendJson(res, game);
   }
   try {
-    const result = await read(id);
+    const result = await read(id, !combined);
     if (!result) return sendJson(res, { detail: 'Not found' }, 404);
     return sendJson(res, combined ? result : result.game);
   } catch (error) {
@@ -205,7 +237,7 @@ async function handleScreenshots(res, id) {
       return sendJson(res, cached);
     }
     if (active.has(id)) {
-      const result = await read(id);
+      const result = await read(id, true);
       if (!result) return sendJson(res, gallery([]));
     }
     const detail = cache.get('details:' + id);
