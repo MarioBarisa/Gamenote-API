@@ -1,0 +1,119 @@
+diff --git a/Gamenote/app/(tabs)/search/index.tsx b/Gamenote/app/(tabs)/search/index.tsx
+index cd0413f..96fdb01 100644
+--- a/Gamenote/app/(tabs)/search/index.tsx
++++ b/Gamenote/app/(tabs)/search/index.tsx
+@@ -21,3 +21,3 @@ import { SymbolView } from "expo-symbols";
+ import {useTranslation} from "react-i18next";
+-import {searchGames} from "@/services/gamesApi";
++import {CatalogUnavailable, searchGames} from "@/services/gamesApi";
+
+@@ -28,3 +28,4 @@ export default function SearchIndex() {
+   const [userGamenotesOnly, setUserGamenotesOnly] = useState(true);
+-  const [catalog, setCatalog] = useState<{key: string; results: any[]; failed: false | string} | null>(null);
++  const [catalog, setCatalog] = useState<{key: string; results: any[]; failed: false | string; retryAfter?: number} | null>(null);
++  const [previous, setPrevious] = useState<{scope: string; query: string; results: any[]} | null>(null);
+   const {games, deleteGame, refresh, isLoading, error} = useUserGames();
+@@ -52,2 +53,3 @@ export default function SearchIndex() {
+   if (scope !== history.scope) {
++    setPrevious(null);
+     setScope(history.scope);
+@@ -96,5 +98,19 @@ export default function SearchIndex() {
+   }, [visibleCatalog, saveHistory, historyItems, search]);
+-  const visibleRawgResults = visibleCatalog?.results ?? [];
++  // Keep old results labelled and outside history for the failed query.
++  const retained = visibleCatalog?.failed && previous?.scope === scope ? previous : null;
++  const visibleRawgResults = retained?.results ?? visibleCatalog?.results ?? [];
+   const visibleIsSearching = catalogKey !== null && visibleCatalog === null;
+
++  useEffect(() => {
++    if (!search.trim()) setPrevious(null);
++  }, [search]);
++
++  useEffect(() => {
++    if (!catalog?.retryAfter) return;
++    const timer = setTimeout(() => {
++      setCatalog(current => current === catalog ? {...catalog, retryAfter: undefined} : current);
++    }, catalog.retryAfter * 1000);
++    return () => clearTimeout(timer);
++  }, [catalog]);
++
+   useEffect(() => {
+@@ -110,3 +126,7 @@ export default function SearchIndex() {
+         const data = local ? await searchIgdbGames(search, controller.signal) : await searchGames(search, 1, controller.signal);
+-        if (!controller.signal.aborted) setCatalog({key: catalogKey, results: data.results ?? [], failed: false});
++        if (!controller.signal.aborted) {
++          const results = data.results ?? [];
++          setPrevious(results.length ? {scope, query: search, results} : null);
++          setCatalog({key: catalogKey, results, failed: false});
++        }
+       } catch (failure) {
+@@ -115,3 +135,4 @@ export default function SearchIndex() {
+           /network|fetch|timeout/i.test(message) ? "ui.network" : "ui.service";
+-        if (!controller.signal.aborted) setCatalog({key: catalogKey, results: [], failed});
++        const retryAfter = failure instanceof CatalogUnavailable ? failure.retryAfter : undefined;
++        if (!controller.signal.aborted) setCatalog({key: catalogKey, results: [], failed, retryAfter});
+       } finally {
+@@ -122,3 +143,3 @@ export default function SearchIndex() {
+     return () => { controller.abort(); clearTimeout(timer); clearTimeout(timeout); };
+-  }, [focused, catalogKey, search, local, settled]);
++  }, [focused, catalogKey, search, local, settled, scope]);
+
+@@ -275,3 +296,3 @@ export default function SearchIndex() {
+
+-              {!visibleIsSearching && !!search.trim() && visibleRawgResults.length === 0 && (
++              {!visibleIsSearching && !!search.trim() && (visibleRawgResults.length === 0 || !!visibleCatalog?.failed) && (
+                 <Text style={{color: t.secondaryText, textAlign: 'center', padding: 16}}>
+@@ -281,4 +302,6 @@ export default function SearchIndex() {
+
+-              {!!visibleCatalog?.failed && <Pressable accessibilityRole="button" style={{padding: 14, alignItems: "center"}}
++              {!!visibleCatalog?.failed && <Pressable accessibilityRole="button" disabled={!!visibleCatalog.retryAfter}
++                style={{padding: 14, alignItems: "center", opacity: visibleCatalog.retryAfter ? 0.5 : 1}}
+                 onPress={() => setCatalog(null)}><Text style={{color: t.accent}}>{tr("ui.retry")}</Text></Pressable>}
++              {!!retained && <Text style={{color: t.secondaryText}}>{retained.query}</Text>}
+               {visibleRawgResults.length > 0 && (
+diff --git a/Gamenote/services/gamesApi.ts b/Gamenote/services/gamesApi.ts
+index 8e3e739..8f8383d 100644
+--- a/Gamenote/services/gamesApi.ts
++++ b/Gamenote/services/gamesApi.ts
+@@ -6,2 +6,11 @@ const key = encodeURIComponent(GAMENOTE_API_KEY)
+
++export class CatalogUnavailable extends Error {
++  retryAfter: number
++  constructor(response: Response) {
++    super("catalogSearch")
++    const seconds = Number(response.headers.get("Retry-After"))
++    this.retryAfter = Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 86400 ? seconds : 1
++  }
++}
++
+ function catalogResults(items: unknown) {
+@@ -14,2 +23,5 @@ export async function searchGames(query: string, page = 1, signal?: AbortSignal)
+   )
++  if (response.headers.get("X-Gamenote-Fallback") === "1" || [429,503,504].includes(response.status)) {
++    throw new CatalogUnavailable(response)
++  }
+   if (!response.ok) throw new Error("catalogSearch")
+diff --git a/Gamenote/tests/catalogFallback.test.cjs b/Gamenote/tests/catalogFallback.test.cjs
+new file mode 100644
+index 0000000..4a05c99
+--- /dev/null
++++ b/Gamenote/tests/catalogFallback.test.cjs
+@@ -0,0 +1,18 @@
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const load = require('./loadGameModule.cjs');
++const { searchGames, CatalogUnavailable } = load('services/gamesApi.ts', {
++  '@/constants/env': { GAMENOTE_API_KEY: 'fixture' },
++});
++
++test('retryable search failure does not become an empty catalog', async t => {
++  const mock = t.mock.method(global, 'fetch', async () => Response.json({ results: [] }, {
++    headers: { 'X-Gamenote-Fallback': '1', 'Retry-After': '2' },
++  }));
++  await assert.rejects(searchGames('Title'), error => error instanceof CatalogUnavailable && error.retryAfter === 2);
++  mock.mock.mockImplementation(async () => Response.json({ results: [{ id: 1, name: 'Title' }] }));
++  assert.equal((await searchGames('Title')).results[0].name, 'Title');
++  mock.mock.mockImplementation(async () => Response.json({ results: [] }));
++  assert.deepEqual((await searchGames('Empty')).results, []);
++  assert.equal(mock.mock.callCount(), 3);
++});
