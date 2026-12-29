@@ -15,10 +15,11 @@ function safeEqual(a, b) {
 
 function authenticate(req) {
   const secret = process.env.API_SECRET;
-  if (!secret) return true; // not configured -> open (dev only)
+  if (!secret) return !process.env.VERCEL;
 
   const q = req.query || {};
   const header = (req.headers || {}).authorization || '';
+  if (Array.isArray(q.key) || typeof header !== 'string') return false;
   const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
 
   const candidate = q.key || bearer;

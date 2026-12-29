@@ -1,12 +1,13 @@
 // Optional IGDB reads. No new fields, queries or response rules on legacy routes.
 const igdb = require('./igdb');
 const { createCache } = require('./cache');
-const { sendJson } = require('./cors');
+const { parseIds } = require('./params');
+const { sendJson, unavailable } = require('./cors');
 const { cover, image, screenshot } = require('./images');
 const { dateFromUnix } = require('./map');
 
 const HOUR = 60 * 60 * 1000;
-const LIMIT = 25;
+
 const cache = createCache(1024);
 const cardFields = ['id', 'name', 'cover.image_id', 'first_release_date',
   'themes.name', 'age_ratings.rating_category.rating'];
@@ -150,7 +151,7 @@ async function read(spec, ids) {
   const missing = ids.filter(id => !found.get(id)).sort((a, b) => a - b);
   if (missing.length) {
     const body = `fields ${spec.fields.join(',')}; where ${spec.id} = (${missing.join(',')}); limit ${missing.length};`;
-    const rows = await igdb.post(spec.endpoint, body);
+    const rows = await (ids.length > 1 && spec !== times ? igdb.post(spec.endpoint, body, true) : igdb.post(spec.endpoint, body));
     const expected = new Set(missing);
     const items = rows.map(row => {
       const id = row[spec.id];
@@ -165,13 +166,6 @@ async function read(spec, ids) {
     }
   }
   return ids.map(id => found.get(id)).filter(Boolean);
-}
-
-function parseIds(raw) {
-  if (typeof raw !== 'string' || raw.length > LIMIT * 11) return null;
-  const list = raw.split(',');
-  if (list.length > LIMIT || list.some(id => !/^[1-9]\d{0,9}$/.test(id))) return null;
-  return [...new Set(list.map(Number))];
 }
 
 async function handleInsights(req, res, segments) {
@@ -209,8 +203,7 @@ async function handleInsights(req, res, segments) {
     }
     return sendJson(res, results[0]);
   } catch (error) {
-    const status = error.name === 'TimeoutError' ? 504 : error.status === 429 ? 429 : 502;
-    return sendJson(res, { detail: 'Catalog temporarily unavailable' }, status);
+    return unavailable(res, error);
   }
 }
 
