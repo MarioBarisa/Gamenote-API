@@ -15,6 +15,21 @@ function retryMs(value) {
   return 2000 * 2 ** Math.min(5, throttles++) + Math.floor(Math.random() * 250);
 }
 
+async function discard(response) {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // A closed stream must not mask a rate limit or a rejected token.
+  }
+}
+
+async function throttled(response) {
+  const delay = retryMs(response.headers.get('retry-after'));
+  queue.pause(delay);
+  await discard(response);
+  throw Object.assign(failure(429, Math.ceil(delay / 1000)), { delay });
+}
+
 async function requestToken() {
   const { IGDB_CLIENT_ID, IGDB_CLIENT_SECRET } = process.env;
   if (!IGDB_CLIENT_ID || !IGDB_CLIENT_SECRET) throw failure(503);
@@ -27,12 +42,8 @@ async function requestToken() {
     }),
   });
   if (!res.ok) {
-    await res.body?.cancel();
-    if (res.status === 429) {
-      const ms = retryMs(res.headers.get('retry-after'));
-      queue.pause(ms);
-      throw failure(429, Math.ceil(ms / 1000));
-    }
+    if (res.status === 429) return throttled(res);
+    await discard(res);
     throw failure(503, 2);
   }
   const data = await res.json();
@@ -63,14 +74,12 @@ async function send(endpoint, body, token) {
       },
     });
     if (res.status !== 200 || res.headers.has('content-range')) {
-      await res.body?.cancel();
-      if (res.status === 401) return null;
       if (res.status === 429) {
         add('throttled');
-        const delay = retryMs(res.headers.get('retry-after'));
-        queue.pause(delay);
-        throw Object.assign(failure(429, Math.ceil(delay / 1000)), { delay });
+        return await throttled(res);
       }
+      await discard(res);
+      if (res.status === 401) return null;
       throw failure(res.status === 503 ? 503 : 502);
     }
     const rows = await res.json();
@@ -87,6 +96,7 @@ async function send(endpoint, body, token) {
 async function query(endpoint, body, batch, recheck) {
   for (let attempt = 0; attempt < 2; attempt++) {
     signal().throwIfAborted();
+    queue.checkPause();
     const token = await getToken();
     await queue.acquire(batch);
     let lease;
@@ -97,6 +107,8 @@ async function query(endpoint, body, batch, recheck) {
       if (recheck?.()) return null;
       lease = await permit.acquire(batch);
       signal().throwIfAborted();
+      // Another active response may have started a pause during acquisition.
+      queue.checkPause();
       const rows = await send(endpoint, body, token);
       if (rows) return rows;
       // A late rejection cannot invalidate another caller's newer token.
@@ -104,7 +116,7 @@ async function query(endpoint, body, batch, recheck) {
     } catch (error) {
       if (error.status === 429) {
         pauseMs = error.delay || error.retry * 1000;
-        queue.pause(pauseMs);
+        if (!error.delay) queue.pause(pauseMs);
       }
       throw error;
     } finally {

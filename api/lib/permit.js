@@ -66,6 +66,9 @@ async function command(action, id, pauseMs = 0) {
     }
     throw unavailable();
   } catch (error) {
+    // A disconnected reader is not evidence that the coordinator is down.
+    // If Redis granted the abandoned request, its lease still expires.
+    if (action !== 'release') signal().throwIfAborted();
     if (error.denied) throw error;
     unavailableUntil = Date.now() + 2000;
     throw unavailable();

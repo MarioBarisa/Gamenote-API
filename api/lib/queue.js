@@ -10,8 +10,21 @@ let active = 0;
 let wake;
 let streak = 0;
 
+function spacingMs() {
+  return process.env.IGDB_COORDINATION === 'redis' ? 280 : 310;
+}
+
+function checkPause() {
+  const remainingMs = pausedUntil - Date.now();
+  if (remainingMs > 0) {
+    mark({ rejected: true });
+    throw failure(429, Math.ceil(remainingMs / 1000));
+  }
+}
+
 function pause(ms) {
   pausedUntil = Math.max(pausedUntil, Date.now() + ms);
+  dispatch();
 }
 
 function dispatch() {
@@ -32,8 +45,13 @@ function dispatch() {
     return;
   }
   const task = batch ? imports[0] : interactive[0];
+  // The event loop may deliver a slot timer before an overdue expiry timer.
+  if (performance.now() >= task.expiresAt) {
+    task.finish(failure(503, 1));
+    return dispatch();
+  }
   active++;
-  nextStart = now + (process.env.IGDB_COORDINATION === 'redis' ? 280 : 310);
+  nextStart = now + spacingMs();
   if (batch) nextImport = now + 1000;
   streak = batch ? 0 : streak + 1;
   task.finish();
@@ -50,14 +68,22 @@ async function acquire(batch) {
   const stop = signal();
   stop.throwIfAborted();
   const started = performance.now();
+  const queueTimeoutMs = batch ? 2000 : 800;
   try {
-    if (queue.length >= (batch ? 2 : 6)) throw failure(503, 1);
+    checkPause();
+    // Reject work that cannot start within budget even if the other lane is idle.
+    const now = Date.now();
+    const earliest = Math.max(now, nextStart, batch ? nextImport : 0);
+    const delayMs = earliest - now + queue.length * (batch ? 1000 : spacingMs());
+    if (queue.length >= (batch ? 2 : 6) || delayMs >= queueTimeoutMs) {
+      throw failure(503, Math.max(1, Math.ceil(delayMs / 1000)));
+    }
     await new Promise((resolve, reject) => {
       const abort = () => { finish(stop.reason); dispatch(); };
       const timer = setTimeout(() => {
         finish(failure(503, 1));
         dispatch();
-      }, batch ? 2000 : 800);
+      }, queueTimeoutMs);
       function finish(error) {
         clearTimeout(timer);
         stop.removeEventListener('abort', abort);
@@ -65,7 +91,7 @@ async function acquire(batch) {
         if (error) reject(error);
         else resolve();
       }
-      const task = { finish };
+      const task = { finish, expiresAt: started + queueTimeoutMs };
       queue.push(task);
       stop.addEventListener('abort', abort, { once: true });
       dispatch();
@@ -78,4 +104,4 @@ async function acquire(batch) {
   }
 }
 
-module.exports = { acquire, release, pause };
+module.exports = { acquire, release, pause, checkPause };
