@@ -48,8 +48,15 @@ test('bad status, partial body and invalid JSON do not prove absence, recovery s
   assert.equal(network.mock.callCount(),8);
 });
 
-test('CI preview fixtures do not use OAuth, L2 or real permits', async t => {
-  delete process.env.CATALOG_LIVE;
+test('preview never spends quota and CI cannot replace production data with fixtures', async t => {
+  const { simulate } = require('../api/lib/fixture');
+  process.env.CI = 'true';
+  process.env.CATALOG_LIVE = '1';
+  process.env.VERCEL_ENV = 'production';
+  assert.equal(simulate(), false);
+  t.after(() => {
+    for (const key of ['CI','VERCEL_ENV','CATALOG_LIVE','IGDB_COORDINATION']) delete process.env[key];
+  });
   process.env.VERCEL_ENV = 'preview';
   process.env.IGDB_COORDINATION = 'redis';
   const network = t.mock.method(global, 'fetch', async () => { throw new Error(); });

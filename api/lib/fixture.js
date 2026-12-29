@@ -7,8 +7,9 @@ function fixture(endpoint, body) {
 }
 
 function simulate() {
-  return (process.env.VERCEL_ENV === 'preview' || process.env.CI === 'true') &&
-    process.env.CATALOG_LIVE !== '1';
+  // CI can also be present in a production build. Deployment context wins.
+  if (process.env.VERCEL_ENV === 'production') return false;
+  return process.env.VERCEL_ENV === 'preview' || process.env.CI === 'true';
 }
 
 module.exports = { simulate, fixture };

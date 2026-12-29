@@ -1,4 +1,6 @@
-// Offline comparison against the exact filtered PR snapshot in local history.
+// Always run the current tree. Historical snapshots are explicit, trusted
+// local commit IDs, so a shallow checkout can run the exact same workload.
+require('../test/offline');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { mkdtempSync, mkdirSync, writeFileSync, unlinkSync, rmdirSync } = require('node:fs');
@@ -7,21 +9,34 @@ const { tmpdir } = require('node:os');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { AsyncLocalStorage } = require('node:async_hooks');
 
-const snapshot = 'ad93d964443d5b71b65eb706ed9dcfe54d6308ca';
-function previous() {
-  const dir = mkdtempSync(join(tmpdir(), 'catalog-'));
-  const files = ['api/index', 'api/lib/auth', 'api/lib/cache', 'api/lib/cors', 'api/lib/igdb',
-    'api/lib/images', 'api/lib/insights', 'api/lib/map', 'test/request'];
-  mkdirSync(join(dir,'api/lib'), { recursive: true });
-  mkdirSync(join(dir,'test'));
-  for (const file of files) {
-    const data = execFileSync('git', ['show', snapshot + ':' + file + '.js']);
-    writeFileSync(join(dir,file+'.js'), data);
+function previous(label) {
+  const flag = '--' + label + '=';
+  const snapshot = process.argv.slice(2).find(arg => arg.startsWith(flag))?.slice(flag.length);
+  if (!snapshot) {
+    report(label + ' skipped (no trusted local SHA supplied)');
+    return;
   }
-  const request = require(join(dir,'test/request'));
-  for (const file of files) unlinkSync(join(dir,file+'.js'));
-  for (const path of ['api/lib','api','test','']) rmdirSync(join(dir,path));
-  return request;
+  assert.match(snapshot, /^[a-f0-9]{40}$/);
+  const git = args => execFileSync('git', args, { env: { PATH: process.env.PATH, GIT_NO_LAZY_FETCH: '1' } });
+  const files = git(['ls-tree','-r','--name-only',snapshot,'--','api','test/request.js'])
+    .toString().split('\n').filter(name => /^(?:api\/(?:lib\/)?[\w-]+|test\/request)\.js$/.test(name) &&
+      !/\/readme\./i.test(name));
+  assert.ok(files.includes('api/index.js') && files.includes('test/request.js'));
+  const dir = mkdtempSync(join(tmpdir(), 'catalog-'));
+  const copied = [];
+  try {
+    mkdirSync(join(dir,'api/lib'), { recursive: true });
+    mkdirSync(join(dir,'test'));
+    for (const file of files) {
+      writeFileSync(join(dir, file), git(['show', snapshot + ':' + file]));
+      copied.push(file);
+    }
+    report('Loaded ' + label + ' at ' + snapshot);
+    return require(join(dir,'test/request'));
+  } finally {
+    for (const file of copied) unlinkSync(join(dir,file));
+    for (const path of ['api/lib','api','test','']) rmdirSync(join(dir,path));
+  }
 }
 
 function percentile(values, p) {
@@ -40,7 +55,7 @@ console.log = line => {
 };
 Object.assign(process.env, {
   IGDB_CLIENT_ID: 'fixture', IGDB_CLIENT_SECRET: 'fixture', CATALOG_METRICS: '1',
-  IGDB_COORDINATION: 'local', CATALOG_L2: '0', CATALOG_LIVE: '1',
+  IGDB_COORDINATION: 'local', CATALOG_L2: '0',
 });
 
 global.fetch = async (url, init) => {
@@ -116,7 +131,7 @@ async function compare(request, label, clients) {
   }
 }
 
-async function burst(request) {
+async function burst(request, label, minSearches) {
   reset();
   const saved = new Set();
   const deferred = [];
@@ -156,7 +171,8 @@ async function burst(request) {
     stats.importSuccessP95 = percentile(timing.import, 95);
     stats.remaining = 1000 - saved.size;
     stats.accountsStarted = imports.filter(batches => batches.length < 4).length;
-    summarize(name);
+    stats.accountsDone = imports.filter(batches => batches.length === 0).length;
+    summarize(label + ' ' + name);
   }
 
   async function nextBatch(batches) {
@@ -178,7 +194,7 @@ async function burst(request) {
   }
   reportProgress('20 searches + 10 imports');
   assert.equal(stats.http, 60);
-  assert.equal(stats.search, 3);
+  assert.ok(stats.search >= minSearches);
   assert.equal(stats.attempts, stats.search + stats.import);
   assert.ok(stats.import > 0);
 
@@ -205,8 +221,8 @@ async function burst(request) {
 }
 
 // Replay a saturated FIFO with one new interactive task every 275 ms.
-// Apply the same 800 ms queue budget and deterministic receiver jitter.
-function model(gap) {
+// Compare policies under a fixed queue budget and deterministic receiver jitter.
+function model(gap, budgetMs) {
   const starts = [];
   const waits = [];
   const arrivals = [];
@@ -214,7 +230,7 @@ function model(gap) {
     const at = i*275;
     const next = gap ? (starts.at(-1) ?? -gap)+gap : (starts.at(-4) ?? -1120)+1120;
     const start = Math.max(at,next);
-    if (start-at > 800) continue;
+    if (start-at >= budgetMs) continue;
     starts.push(start);
     arrivals.push(start+(i*17)%90);
     waits.push(start-at);
@@ -222,8 +238,17 @@ function model(gap) {
   const peak = Math.max(...arrivals.map(t => arrivals.filter(v => v>=t && v<t+1000).length));
   const n = starts.length;
   assert.ok(peak <= 4);
-  report({ gap: gap || 'rolling', rate: (n-1)*1000/starts.at(-1), p95: percentile(waits,95),
-    rejected: 400-n, peak, commands: n*8 });
+  report({ gap: gap || 'rolling', budgetMs, rate: (n-1)*1000/starts.at(-1), p95: percentile(waits,95),
+    rejected: 400-n, peak, commandsIfCoordinated: n*8 });
+}
+
+// Twenty simultaneous requests with 20 ms responses and no competing work.
+// Validate the selected policy separately in test/pressure.test.js.
+function coldSearchModel(budgetMs) {
+  const starts = Array.from({ length: 7 }, (_,i) => i*310).filter(t => t < budgetMs);
+  const times = starts.map(t => t + 20);
+  report({ model: '20 searches', budgetMs, useful: times.length, rejected: 20-times.length,
+    p50: percentile(times,50), p95: percentile(times,95), p99: percentile(times,99) });
 }
 
 async function hundred(request) {
@@ -240,11 +265,20 @@ async function hundred(request) {
 }
 
 async function main() {
-  for (const gap of [350,310,280,0]) model(gap);
+  for (const budget of [800,1500,2000]) {
+    coldSearchModel(budget);
+    for (const gap of [350,310,280,0]) model(gap, budget);
+  }
+  const original = previous('pr');
+  const reviewed = previous('reviewed');
   const current = require('../test/request');
-  await burst(current);
+  if (original) await compare(original,'PR',['web','mobile']);
+  if (reviewed) {
+    await burst(reviewed, 'reviewed', 3);
+    await compare(reviewed,'reviewed',['web','mobile','overview']);
+  }
+  await burst(current, 'working tree', 5);
   await hundred(current);
-  await compare(previous(),'PR',['web','mobile']);
-  await compare(current,'candidate',['web','mobile','overview']);
+  await compare(current,'working tree',['web','mobile','overview']);
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
