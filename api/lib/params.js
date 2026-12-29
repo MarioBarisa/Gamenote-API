@@ -25,7 +25,8 @@ const validators = {
 };
 
 function validParams(req, allowed) {
-  const params = new URLSearchParams(req.url?.split('?')[1]);
+  const url = req.url || '';
+  const params = new URLSearchParams(url.includes('?') ? url.slice(url.indexOf('?') + 1) : '');
   const seen = new Set();
   for (const name of params.keys()) {
     if (seen.has(name)) return false;

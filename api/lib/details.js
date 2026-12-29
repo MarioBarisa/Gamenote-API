@@ -24,6 +24,7 @@ function gallery(shots) {
 }
 
 function overview(row) {
+  if (row.screenshots === null) throw failure(502);
   if (typeof row.name !== 'string' || !row.name.trim()) throw failure(502);
   return { game: toDetails(row), screenshots: gallery(row.screenshots ?? []) };
 }
@@ -114,8 +115,12 @@ async function readMany(ids, batch) {
   }
   if (joins.size) mark({ cache: 'shared' });
   if (missing.length) {
-    if (active.size + missing.length > 100) throw failure(503, 1);
-    missing.sort((a,b) => a-b);
+    // Keep room for interactive IDs even during a burst of 25-game imports.
+    if (active.size + missing.length > (batch ? 75 : 100)) {
+      mark({ rejected: true });
+      throw failure(503, 1);
+    }
+    missing.sort((a, b) => a - b);
     const join = job(async () => {
       if (batch) return loadBatch(missing);
       const id = missing[0];
@@ -180,7 +185,13 @@ async function handleScreenshots(res, id) {
     const page = cache.get(key) || cache.get('details:' + id)?.screenshots;
     if (page) return sendJson(res, page);
     const fetchedAt = Date.now();
-    const rows = await igdb.post('games', `fields screenshots.id, screenshots.image_id; where id = ${id}; limit 1;`);
+    const body = `fields screenshots.id, screenshots.image_id; where id = ${id}; limit 1;`;
+    const rows = await igdb.post('games', body, false, () => cache.get(key));
+    if (rows === null) {
+      const ready = cache.get(key);
+      if (!ready) throw failure(503, 1);
+      return sendJson(res, ready);
+    }
     const row = rows[0];
     const result = gallery(row?.screenshots ?? []);
     if (row?.id === id && Array.isArray(row.screenshots)) cache.set(key, result, freshMs, hardMs, fetchedAt);

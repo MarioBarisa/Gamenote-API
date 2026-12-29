@@ -3,6 +3,7 @@ const permit = require('./permit');
 const { simulate, fixture } = require('./fixture');
 const queue = require('./queue');
 const pending = new Map();
+let batchJobs = 0;
 let tokenCache;
 let refreshing;
 let throttles = 0;
@@ -27,6 +28,11 @@ async function requestToken() {
   });
   if (!res.ok) {
     await res.body?.cancel();
+    if (res.status === 429) {
+      const ms = retryMs(res.headers.get('retry-after'));
+      queue.pause(ms);
+      throw failure(429, Math.ceil(ms / 1000));
+    }
     throw failure(503, 2);
   }
   const data = await res.json();
@@ -78,14 +84,17 @@ async function send(endpoint, body, token) {
   }
 }
 
-async function query(endpoint, body, batch) {
+async function query(endpoint, body, batch, recheck) {
   for (let attempt = 0; attempt < 2; attempt++) {
+    signal().throwIfAborted();
     const token = await getToken();
     await queue.acquire(batch);
     let lease;
     let pauseMs = 0;
     try {
       signal().throwIfAborted();
+      // A lighter read may have been fulfilled by a queued detail expansion.
+      if (recheck?.()) return null;
       lease = await permit.acquire(batch);
       signal().throwIfAborted();
       const rows = await send(endpoint, body, token);
@@ -106,14 +115,22 @@ async function query(endpoint, body, batch) {
   throw failure(502);
 }
 
-async function post(endpoint, body, batch = false) {
+async function post(endpoint, body, batch = false, recheck) {
+  signal()?.throwIfAborted();
   if (simulate()) return fixture(endpoint, body);
   const id = key(endpoint, body);
   if (pending.has(id)) mark({ cache: 'shared' });
   else {
     // Also bound work waiting for OAuth before queue admission.
-    if (pending.size >= 16) throw failure(503, 1);
-    pending.set(id, job(() => query(endpoint, body, batch), () => pending.delete(id)));
+    if (batch ? batchJobs >= 3 : pending.size - batchJobs >= 14) {
+      mark({ rejected: true });
+      throw failure(503, 1);
+    }
+    if (batch) batchJobs++;
+    pending.set(id, job(() => query(endpoint, body, batch, recheck), () => {
+      pending.delete(id);
+      if (batch) batchJobs--;
+    }));
   }
   try {
     return await pending.get(id)();

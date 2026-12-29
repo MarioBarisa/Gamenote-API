@@ -1,11 +1,11 @@
 // Single catch-all Vercel function: routes /api/* internally.
-// Parses the path segments from req.url (fallback to req.query.path), so it
-// does not depend on Vercel's dynamic-route param injection.
+// Only the URL path selects a route. Query parameters cannot override it.
 //
 // Routed paths:
 //   /api/health
 //   /api/games                           list + search + filter
 //   /api/games/:id                       details
+//   /api/games/:id/overview and /api/games/metadata
 //   /api/games/:id/screenshots
 //   /api/games/:id/game-series
 //   /api/games/{durations,batch} and /api/games/:id/{time-to-beat,similar,insights}
@@ -29,10 +29,6 @@ function one(v) {
 // Resolve URL path segments after /api, e.g. /api/games/1942/screenshots
 // -> ['games', '1942', 'screenshots'].
 function pathSegments(req) {
-  if (req.query && req.query.path !== undefined) {
-    const p = req.query.path;
-    return (Array.isArray(p) ? p : [p]).filter(Boolean);
-  }
   const u = (req.url || '').split('?')[0];
   const segs = u.split('/').filter(Boolean);
   if (segs[0] === 'api') segs.shift();
@@ -76,6 +72,14 @@ function buildWhere(q) {
   return parts.join(' & ');
 }
 
+function validateGames(rows) {
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row?.id) || row.id < 1 || typeof row.name !== 'string' || !row.name.trim()) {
+      throw new Error('Invalid game');
+    }
+  }
+}
+
 async function handleGames(req, res) {
   const q = req.query || {};
   const search = one(q.search) || '';
@@ -98,6 +102,7 @@ async function handleGames(req, res) {
     if (ordering) body += ` sort ${orderingClause(ordering)};`;
 
     const rows = await igdb.post('games', body);
+    validateGames(rows);
     // IGDB's /count endpoint is gone, so report the page size as count.
     const payload = {
       count: (rows || []).length,
@@ -170,6 +175,7 @@ async function handleSeries(req, res, id) {
       }
     }
 
+    validateGames(rels);
     const payload = {
       count: rels.length,
       results: rels
@@ -213,6 +219,7 @@ async function handleMatch(req, res) {
   }
   try {
     const rows = await igdb.post('games', `search ${JSON.stringify(title)}; fields ${MATCH_FIELDS}; limit 20;`);
+    validateGames(rows);
     const target = normalize(title);
     const scored = (rows || []).map((g) => {
       let score = 0;
@@ -271,6 +278,7 @@ async function route(req, res) {
   if (segments.length > 3 || req.url?.split('?')[0].includes('//')) return missing();
   if (a === 'health' && !b) {
     mark({ route: '/health' });
+    if (!validParams(req, [])) return invalid();
     return sendJson(res, { status: 'ok' });
   }
   if (a !== 'games') return missing();

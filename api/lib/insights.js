@@ -117,6 +117,9 @@ const groups = {
 
 function duration(row) {
   // IGDB reports averages in seconds. Zero/missing durations are not instant games.
+  if (row.count != null && (!Number.isSafeInteger(row.count) || row.count < 0)) {
+    throw new Error('Invalid submission count');
+  }
   const seconds = value => Number.isSafeInteger(value) && value > 0 ? value : null;
   return {
     id: row.game_id, main_seconds: seconds(row.hastily),

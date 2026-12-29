@@ -81,6 +81,8 @@ async function observe(req, res, route) {
   try {
     await context.run({ metrics, signal: controller.signal }, route);
   } finally {
+    // Drop remaining joins if another part of a batch failed first.
+    controller.abort(failure(504));
     clearTimeout(timer);
     req.off?.('aborted', stop);
     res.off?.('close', stop);

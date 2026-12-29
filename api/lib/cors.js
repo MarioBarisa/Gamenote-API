@@ -6,7 +6,7 @@ const { mark } = require('./request');
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Gamenote-Client',
   'Access-Control-Expose-Headers': 'Retry-After, X-Gamenote-Fallback',
   'Access-Control-Max-Age': '86400',
