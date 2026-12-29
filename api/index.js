@@ -131,7 +131,7 @@ async function handleGame(req, res, id) {
     // The existing detail query already includes these fields. Preserve a
     // fresher dedicated result and leave the legacy response shape intact.
     if (Array.isArray(game.screenshots) && game.screenshots.length &&
-        game.screenshots.every(s => s?.image_id) && !cache.get(`shots:${id}`)) {
+        game.screenshots.every(s => Number.isSafeInteger(s?.id) && s.id > 0 && s.image_id) && !cache.get(`shots:${id}`)) {
       cache.set(`shots:${id}`, screenshotPage(game.screenshots), SHOT_TTL);
     }
     cache.set(cacheKey, payload, DETAIL_TTL);

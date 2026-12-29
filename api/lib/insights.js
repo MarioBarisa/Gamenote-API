@@ -151,10 +151,15 @@ async function read(spec, ids) {
   if (missing.length) {
     const body = `fields ${spec.fields.join(',')}; where ${spec.id} = (${missing.join(',')}); limit ${missing.length};`;
     const rows = await igdb.post(spec.endpoint, body);
-    for (const row of rows) {
+    const expected = new Set(missing);
+    const items = rows.map(row => {
       const id = row[spec.id];
-      if (!missing.includes(id)) continue;
-      const item = spec.map(row);
+      if (!expected.delete(id)) throw new Error('Invalid catalog row');
+      return spec.map(row);
+    });
+    // Validate the entire response before publishing even one row.
+    for (const item of items) {
+      const id = item.id;
       cache.set(key(id), item, spec.ttl);
       found.set(id, item);
     }
