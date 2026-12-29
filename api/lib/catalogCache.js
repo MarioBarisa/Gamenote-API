@@ -23,14 +23,29 @@ async function access(run) {
   }
 }
 
-async function read(id, map) {
-  const json = await access(async runtime => {
+// Use a separate timestamp, so a delayed fill can't undo an invalidation.
+// It excludes only older positives, never proves absence by itself.
+function invalidate(id, fetchedAt) {
+  return access(async runtime => {
+    add('writeUnits');
+    await runtime.set(key('absent', id), String(fetchedAt), { ttl: hardMs / 1000 });
+  });
+}
+
+async function read(id, map, localTime) {
+  const entry = await access(async runtime => {
     const data = await runtime.get(key('details', id));
     const size = typeof data === 'string' ? Buffer.byteLength(data) : 0;
     add('readUnits', Math.max(1, Math.ceil(size / 8192)));
-    if (size && size <= maxBytes) return data;
+    if (!localTime && !size) return;
+    add('readUnits');
+    const invalidatedAt = Number(await runtime.get(key('absent', id)));
+    const json = size && size <= maxBytes ? data : undefined;
+    return { invalidatedAt, json };
   });
-  if (!json) return;
+  if (!entry) return;
+  const { json, invalidatedAt } = entry;
+  if (!json) return invalidatedAt ? { invalidatedAt } : undefined;
 
   // A malformed entry affects one game. Only SDK failures open the circuit.
   try {
@@ -38,6 +53,7 @@ async function read(id, map) {
     if (schema !== 2 || !Number.isSafeInteger(fetchedAt) || fetchedAt > Date.now() ||
         hardUntil !== fetchedAt + hardMs || freshUntil !== fetchedAt + freshMs ||
         hardUntil <= Date.now() || value?.id !== id || !Array.isArray(value.screenshots)) return;
+    if (invalidatedAt >= fetchedAt) return { invalidatedAt };
     return { fetchedAt, value: map(value) };
   } catch {
     mark({ invalidL2: true });
@@ -56,4 +72,4 @@ function write(id, row, fetchedAt) {
   });
 }
 
-module.exports = { read, write, freshMs, hardMs };
+module.exports = { read, write, invalidate, freshMs, hardMs };
