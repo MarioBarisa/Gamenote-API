@@ -3,7 +3,7 @@
 //   export IGDB_CLIENT_ID=...
 //   export IGDB_CLIENT_SECRET=...
 //   export API_SECRET=...            (match whatever /api will enforce)
-//   node scripts/smoke.js [searchTitle] [gameIdForDetail]
+//   node scripts/smoke.js [searchTitle]
 //
 // Since the functions need a real HTTP entry point, this script inlines the
 // handlers' logic through a tiny fake (req, res) shim so we can verify the
@@ -28,8 +28,7 @@ function loadDotEnv() {
 }
 loadDotEnv();
 
-const { post } = require('../api/lib/igdb');
-const cache = require('../api/lib/cache');
+const assert = require('node:assert/strict');
 
 // Single router: all routes go through api/index.js; we simulate the real HTTP
 // path via req.url (same path-parsing the deployed function uses).
@@ -76,6 +75,8 @@ async function main() {
   // 3) popular/filters (no search, ordering)
   log('GET /api/games (ordering=-metacritic, page_size=3)', (await invoke(['games'], { ordering: '-metacritic', page_size: 3 })).body);
 
+  assert.ok(gameId, 'No search result. Check IGDB credentials and the search title.');
+
   // 4) detail
   if (gameId) log('GET /api/games/:id', (await invoke(['games', String(gameId)])).body);
 
@@ -85,15 +86,34 @@ async function main() {
   // 6) series
   if (gameId) log('GET /api/games/:id/game-series', (await invoke(['games', String(gameId), 'game-series'])).body);
 
+  // Exercise all optional queries with real IGDB fields. Some games have no estimates.
+  const id = String(gameId);
+  for (const [path, params] of [
+    [[id, 'similar'], {}],
+    [[id, 'insights'], { include: 'profile,languages,media,stores,editions' }],
+    [['batch'], { ids: id, include: 'multiplayer,releases' }],
+    [['durations'], { ids: list.body.results.map(game => game.id).join(',') }],
+    [[id, 'time-to-beat'], {}],
+  ]) {
+    const { status, body } = await invoke(['games', ...path], params);
+    const label = '/api/games/' + path.join('/');
+    log(label, { status, count: body?.count, missing: body?.missing });
+    if (path[1] === 'time-to-beat' && status === 404) continue;
+    assert.equal(status, 200, label);
+    if (path[1] === 'insights') assert.ok(body.profile && body.media && body.editions);
+    else if (path[1] === 'time-to-beat') assert.equal(body.id, gameId);
+    else assert.ok(Array.isArray(body.results), label);
+  }
+
   // 7) match
   log('GET /api/games/match', (await invoke(['games', 'match'], { title: searchTitle, year: '2015' })).body);
 
   // 8) auth rejection
   const noKey = await invoke(['games'], { search: searchTitle }, { noKey: true });
-  log('GET /api/games WITHOUT key (expect 401)', noKey);
+  if (process.env.API_SECRET) assert.equal(noKey.status, 401);
 
   // 9) unknown route (expect 404)
-  log('GET /api/bogus (expect 404)', await invoke(['bogus']));
+  assert.equal((await invoke(['bogus'])).status, 404);
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
