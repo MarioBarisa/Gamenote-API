@@ -145,7 +145,7 @@ async function handleSeries(req, res, id) {
     // are rejected by IGDB with a 400.
     const flat = (prefix) => SERIES_FIELDS.split(', ').map((s) => `${prefix}.${s}`).join(', ');
     const body = `fields ${flat('franchises.games')}, ${flat('collections.games')}; where id = ${id}; limit 1;`;
-    const rows = await igdb.post('games', body);
+    const rows = await igdb.post('games', body, 'secondary');
     const game = rows && rows[0];
 
     let rels = [];
@@ -161,7 +161,7 @@ async function handleSeries(req, res, id) {
 
     // Fallback: resolve franchise/collection ids in two steps.
     if (rels.length === 0) {
-      const g = await igdb.post('games', `fields franchises, collections; where id = ${id}; limit 1;`);
+      const g = await igdb.post('games', `fields franchises, collections; where id = ${id}; limit 1;`, 'secondary');
       // Collections and franchises have independent ID spaces.
       const filters = [];
       for (const relation of ['franchises', 'collections']) {
@@ -171,7 +171,7 @@ async function handleSeries(req, res, id) {
       }
       if (filters.length) {
         rels = await igdb.post('games',
-          `fields ${SERIES_FIELDS}; where (${filters.join(' | ')}) & id != ${id}; limit 50;`);
+          `fields ${SERIES_FIELDS}; where (${filters.join(' | ')}) & id != ${id}; limit 50;`, 'secondary');
       }
     }
 
@@ -218,7 +218,7 @@ async function handleMatch(req, res) {
     return sendJson(res, cached);
   }
   try {
-    const rows = await igdb.post('games', `search ${JSON.stringify(title)}; fields ${MATCH_FIELDS}; limit 20;`);
+    const rows = await igdb.post('games', `search ${JSON.stringify(title)}; fields ${MATCH_FIELDS}; limit 20;`, 'background');
     validateGames(rows);
     const target = normalize(title);
     const scored = (rows || []).map((g) => {

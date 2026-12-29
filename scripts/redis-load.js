@@ -14,17 +14,35 @@ async function main() {
   const redis = spawn('redis-server', ['--port','0','--save','','--appendonly','no',
     '--unixsocket', socket, '--dir', dir], { stdio: 'ignore' });
   const cli = (...args) => JSON.parse(execFileSync('redis-cli', ['-s',socket,'--json',...args]));
+  // Redis counts commands executed inside Lua separately. Compare the meter
+  // with the server, not just another copy of the worker's arithmetic.
+  function commandCount() {
+    const info = execFileSync('redis-cli', ['-s',socket,'--raw','INFO','commandstats'], { encoding: 'utf8' });
+    const calls = info.matchAll(/^cmdstat_(?:eval|get|time|set):calls=(\d+)/gm);
+    return [...calls].reduce((total, match) => total + Number(match[1]), 0);
+  }
   const workers = [];
   const starts = [];
   let active = 0;
   let peak = 0;
   let bodyMs = 10;
   let throttle = false;
+  let collisions = false;
   const server = createServer((req, res) => {
-    req.resume();
     starts.push(performance.now());
     peak = Math.max(peak, ++active);
     res.on('close', () => active--);
+    if (collisions) {
+      let body = '';
+      req.on('data', chunk => { body += chunk; });
+      req.on('end', () => {
+        const id = Number(/where id = \((\d+)/.exec(body)?.[1]) || 1;
+        const row = { id, name: 'Search result', screenshots: [] };
+        setTimeout(() => res.end(JSON.stringify([row])), 20);
+      });
+      return;
+    }
+    req.resume();
     if (throttle) {
       res.writeHead(429, { 'Retry-After': '2' });
       return res.end();
@@ -52,6 +70,7 @@ async function main() {
       IGDB_COORDINATION: 'redis', IGDB_CLIENT_ID: 'fixture', IGDB_CLIENT_SECRET: 'fixture',
       UPSTASH_REDIS_REST_TOKEN: 'fixture', UPSTASH_REDIS_REST_URL: 'https://test.upstash.io',
     };
+    if (process.env.LD_LIBRARY_PATH) env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
     function start() {
       const worker = fork(require.resolve('./redis-worker'), [], { env });
       workers.push(worker);
@@ -64,6 +83,7 @@ async function main() {
     const state = () => JSON.parse(cli('GET',key('igdb','fixture')));
     const lost = Object.keys(state().active)[0];
     assert.ok(lost);
+    const initialCommands = commandCount();
     const results = new Map();
     const costs = [0,0,0,0];
     for (const [i, worker] of workers.slice(0,4).entries()) {
@@ -77,6 +97,7 @@ async function main() {
     await sleep(500);
     assert.equal(results.get(-1), 503);
     assert.equal(starts.length, 0);
+    await sleep(2000); // Let the late-grant circuit reopen before measuring throughput.
     // Keep an eligible backlog with a small allowance for CLI process startup.
     for (let id = 0; id < 16; id++) {
       workers[id % 4].send({ id });
@@ -91,9 +112,11 @@ async function main() {
     }
     for (let i = 0; i < 80 && results.size < 41; i++) await sleep(100);
     assert.equal(results.size, 41);
+    const metered = commandCount() - initialCommands;
     assert.ok(!state().active[lost]);
     assert.deepEqual(Object.keys(state().active), []);
     const loadCommands = costs.reduce((a, b) => a + b) + 4;
+    assert.equal(metered, loadCommands - 4); // crashed lease predates the snapshot
     let window = 0;
     for (let i = 0; i < starts.length; i++) {
       window = Math.max(window, starts.filter(time => time >= starts[i] && time < starts[i]+1000).length);
@@ -126,6 +149,43 @@ async function main() {
     assert.equal(starts.length, before + 2);
     assert.deepEqual(Object.keys(state().active), []);
     console.log('Cross-process 429, expiry and recovery passed');
+
+    // Six independent collisions. Time the 60 ms from the receiver seeing
+    // the batch, not from IPC dispatch or cold worker startup.
+    collisions = true;
+    async function read(index, id, route) {
+      const worker = workers[index];
+      const result = once(worker, 'message', { signal: AbortSignal.timeout(4000) });
+      worker.send({ id, route });
+      const [reply] = await result;
+      assert.equal(reply.id, id);
+      return reply.useful;
+    }
+    const sum = () => costs.reduce((a,b) => a+b);
+    const beforeCost = sum();
+    const beforeRedis = commandCount();
+    const beforeReads = starts.length;
+    const successes = [];
+    for (let round = 0; round < 6; round++) {
+      await sleep(1100);
+      const arrival = once(server, 'request', { signal: AbortSignal.timeout(3000) });
+      const base = 1000 + round * 10;
+      const batch = read(0, base, 'games/metadata');
+      await arrival;
+      await sleep(60);
+      const searches = await Promise.all([1,2,3].map(i => read(i, base+i, 'games')));
+      assert.ok(await batch);
+      assert.ok(searches.some(Boolean), 'no useful search in round ' + round);
+      successes.push(searches.filter(Boolean).length);
+    }
+    const commands = commandCount() - beforeRedis;
+    const useful = 6 + successes.reduce((a,b) => a+b);
+    assert.equal(sum() - beforeCost, commands);
+    assert.equal(starts.length - beforeReads, useful);
+    for (const t of starts) assert.ok(starts.filter(v => v >= t && v < t+1000).length <= 4);
+    assert.ok(peak <= 7 && active === 0);
+    assert.deepEqual(Object.keys(state().active), []);
+    console.log({ batches: 6, successes, useful, commands, perUseful: commands / useful });
   } finally {
     for (const worker of workers) if (worker.connected) worker.disconnect();
     server.close();

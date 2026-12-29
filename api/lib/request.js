@@ -20,6 +20,11 @@ function add(field, amount = 1) {
   if (metrics) metrics[field] = (metrics[field] || 0) + amount;
 }
 
+// A client may only lower priority, never elevate an import to a search.
+function backgroundRequest() {
+  return context.getStore()?.background === true;
+}
+
 function signal() {
   return context.getStore()?.signal;
 }
@@ -79,7 +84,8 @@ async function observe(req, res, route) {
   req.signal?.addEventListener('abort', stop);
   if (req.signal?.aborted || req.aborted) stop();
   try {
-    await context.run({ metrics, signal: controller.signal }, route);
+    const background = req.headers?.['x-gamenote-work'] === 'import';
+    await context.run({ metrics, signal: controller.signal, background }, route);
   } finally {
     // Drop remaining joins if another part of a batch failed first.
     controller.abort(failure(504));
@@ -93,4 +99,4 @@ async function observe(req, res, route) {
   }
 }
 
-module.exports = { observe, job, signal, untilAbort, mark, add, key, failure };
+module.exports = { backgroundRequest, observe, job, signal, untilAbort, mark, add, key, failure };

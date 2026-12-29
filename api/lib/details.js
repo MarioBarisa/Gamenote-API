@@ -115,7 +115,7 @@ async function loadBatch(ids) {
   const body = `fields ${DETAIL_FIELDS}; where id = (${ids.join(',')}); limit ${ids.length};`;
   let rows;
   try {
-    rows = await igdb.post('games', body, true);
+    rows = await igdb.post('games', body, 'background');
   } catch (error) {
     const stale = new Map();
     for (const id of ids) {
@@ -246,7 +246,7 @@ async function handleScreenshots(res, id) {
     if (page) return sendJson(res, page);
     const fetchedAt = Date.now();
     const body = `fields screenshots.id, screenshots.image_id; where id = ${id}; limit 1;`;
-    const rows = await igdb.post('games', body, false, () => cache.get(key));
+    const rows = await igdb.post('games', body, 'secondary', () => cache.get(key));
     if (rows === null) {
       const ready = cache.get(key);
       if (!ready) throw failure(503, 1);

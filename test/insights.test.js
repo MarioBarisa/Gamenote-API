@@ -45,7 +45,7 @@ test('time-to-beat preserves seconds, input order and missing IDs, sharing the d
   const response = await request('games/durations', { ids: '2,1,3,2' });
   assert.equal(response.status, 200);
   assert.deepEqual(post.mock.calls[0].arguments, ['game_time_to_beats',
-    'fields game_id,hastily,normally,completely,count; where game_id = (1,2,3); limit 3;']);
+    'fields game_id,hastily,normally,completely,count; where game_id = (1,2,3); limit 3;', 'background']);
   const expected = { id: 1, main_seconds: 1800, main_extra_seconds: 7200, completionist_seconds: 10800, submissions: 15 };
   assert.deepEqual(response.data, { count: 2, results: [
     { id: 2, main_seconds: null, main_extra_seconds: null, completionist_seconds: null, submissions: null },

@@ -149,7 +149,7 @@ function insights(keys) {
 
 // A detail request and an overlapping batch can reuse individual cached rows.
 // Canonicalize cold queries but always return rows in first-requested order.
-async function read(spec, ids) {
+async function read(spec, ids, batch) {
   const key = id => 'v2:' + spec.key + ':' + id;
   const found = new Map(ids.map(id => [id, cache.get(key(id))]));
   const missing = ids.filter(id => found.get(id) === null).sort((a, b) => a - b);
@@ -160,7 +160,7 @@ async function read(spec, ids) {
     const fetchedAt = Date.now();
     let rows;
     try {
-      rows = await igdb.post(spec.endpoint, body);
+      rows = await igdb.post(spec.endpoint, body, batch ? 'background' : 'secondary');
     } catch (error) {
       for (const id of missing) {
         const stale = cache.stale(key(id));
@@ -215,7 +215,7 @@ async function handleInsights(req, res, segments) {
   }
 
   try {
-    const results = await read(spec, ids);
+    const results = await read(spec, ids, batch);
     if (batch) {
       const present = new Set(results.map(row => row.id));
       const missing = ids.filter(id => !present.has(id));
