@@ -105,14 +105,50 @@ test('corrupt batch cannot publish missing IDs to a strict joiner', async t => {
     { id: 781, name: 'Good', screenshots: [] },
     { id: 782, name: 'Invalid gallery', screenshots: [{ image_id: 'pic' }] },
   ]);
-  const [whole, subset, legacy] = await Promise.all([
+  const [whole, subset, legacy, absent, shots] = await Promise.all([
     request('games/metadata', { ids: '781,782,783' }),
     request('games/metadata', { ids: '783' }),
     request('games/781'),
+    request('games/783'),
+    request('games/783/screenshots'),
   ]);
   assert.equal(whole.status, 502);
   assert.equal(subset.status, 502);
   assert.equal(subset.data.missing, undefined);
   assert.equal(legacy.data.name, 'Good');
+  assert.equal(absent.headers['X-Gamenote-Fallback'], '1');
+  assert.equal(shots.headers['X-Gamenote-Fallback'], '1');
   for (const id of [781,782,783]) assert.equal(cache.get('details:' + id), null);
+});
+
+test('a malformed L2 payload cannot hide an independently confirmed invalidation', async t => {
+  const advance = useRegion(t);
+  const post = t.mock.method(igdb, 'post', async () => [{ id: 785, name: 'Old', screenshots: [] }]);
+  await request('games/785');
+  advance(regional.freshMs + 1);
+  await regional.invalidate(785, Date.now());
+  const shared = global[Symbol.for('@vercel/request-context')].get().cache;
+  // The SDK hashes the key. Corrupt only the first (positive) value.
+  const [detailKey] = shared.keys();
+  assert.equal(JSON.parse(shared.get(detailKey)).value.id, 785);
+  shared.set(detailKey, '{');
+  post.mock.mockImplementation(async () => { throw { status: 503 }; });
+  assert.equal((await request('games/785/overview')).status, 503);
+  assert.equal(cache.stale('details:785'), null);
+});
+
+test('25 known imports use zero regional operations, only confirmed misses write markers', async t => {
+  useRegion(t);
+  const shared = global[Symbol.for('@vercel/request-context')].get().cache;
+  const reads = t.mock.method(shared, 'get');
+  const writes = t.mock.method(shared, 'set');
+  const ids = Array.from({ length: 25 }, (_,i) => 810 + i);
+  const post = t.mock.method(igdb, 'post', async () => ids.map(id => ({ id, name: 'Game', screenshots: [] })));
+  assert.equal((await request('games/metadata', { ids: ids.join(',') })).data.count, 25);
+  assert.equal(writes.mock.callCount(), 0);
+  post.mock.mockImplementation(async () => []);
+  const missing = ids.map(id => id + 100);
+  assert.deepEqual((await request('games/metadata', { ids: missing.join(',') })).data.missing, missing);
+  assert.equal(writes.mock.callCount(), 25);
+  assert.equal(reads.mock.callCount(), 0);
 });
