@@ -64,6 +64,28 @@ test('a provider pause survives a failing body cancellation', async t => {
   assert.equal(network.mock.callCount(), calls);
 });
 
+test('Retry-After as an HTTP date blocks new searches until expiry and then recovers', async t => {
+  let now = Math.ceil(Date.now() / 1000) * 1000 + 40000;
+  t.mock.method(Date, 'now', () => now);
+  let sent = 0;
+  t.mock.method(global, 'fetch', async url => {
+    if (url.includes('oauth2')) return Response.json({ access_token: 'fixture', expires_in: 3600 });
+    if (++sent === 1) return Response.json([], {
+      status: 429, headers: { 'Retry-After': new Date(now + 4000).toUTCString() },
+    });
+    return Response.json([{ id: 8, name: 'Back' }]);
+  });
+  const search = () => request('games', { search: 'HTTP date' });
+  const reply = await search();
+  assert.equal(reply.headers['Retry-After'], '4');
+  now += 3950;
+  assert.equal((await search()).headers['X-Gamenote-Fallback'], '1');
+  assert.equal(sent, 1);
+  now += 51;
+  assert.equal((await search()).data.count, 1);
+  assert.equal(sent, 2);
+});
+
 test('queued Redis requests leave a full gap after a delayed permit arrives', async t => {
   const base = Date.now() + 60000;
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: base });

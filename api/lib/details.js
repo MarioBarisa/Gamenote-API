@@ -181,9 +181,11 @@ async function readMany(ids, batch, legacy = false) {
   // At most 25 queries, all but one already running.
   const groups = await Promise.all([...joins].map(join => join()));
   for (const group of groups) {
+    // A legacy reader can use its own valid base row from a broken batch.
+    // A missing row in that same batch is unverified and needs a fallback.
+    const hasLegacyRow = legacy && group.has(ids[0]);
     for (const [id, value] of group) {
-      // Validate the entire source batch even for a reader of only a subset.
-      if (value && !legacy) requireGallery(value);
+      if (value && !hasLegacyRow) requireGallery(value);
       found.set(id, value);
     }
   }

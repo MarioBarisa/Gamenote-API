@@ -45,18 +45,20 @@ async function read(id, map, localTime) {
   });
   if (!entry) return;
   const { json, invalidatedAt } = entry;
-  if (!json) return invalidatedAt ? { invalidatedAt } : undefined;
+  const marker = Number.isSafeInteger(invalidatedAt) && invalidatedAt > 0 ? { invalidatedAt } : undefined;
+  if (!json) return marker;
 
   // A malformed entry affects one game. Only SDK failures open the circuit.
   try {
     const { schema, fetchedAt, freshUntil, hardUntil, value } = JSON.parse(json);
     if (schema !== 2 || !Number.isSafeInteger(fetchedAt) || fetchedAt > Date.now() ||
         hardUntil !== fetchedAt + hardMs || freshUntil !== fetchedAt + freshMs ||
-        hardUntil <= Date.now() || value?.id !== id || !Array.isArray(value.screenshots)) return;
-    if (invalidatedAt >= fetchedAt) return { invalidatedAt };
+        hardUntil <= Date.now() || value?.id !== id || !Array.isArray(value.screenshots)) return marker;
+    if (marker && invalidatedAt >= fetchedAt) return marker;
     return { fetchedAt, value: map(value) };
   } catch {
     mark({ invalidL2: true });
+    return marker;
   }
 }
 

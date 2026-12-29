@@ -14,6 +14,7 @@ test('a search arriving 55 ms into an import gets the next slot for all bulk pat
     if (url.includes('oauth2')) return Response.json({ access_token: 'fixture', expires_in: 3600 });
     const id = Number(body.match(/where (?:id|game_id) = \((\d+)/)?.[1]) || 1;
     starts.push(body.startsWith('search "User') ? 'user' : 'bulk');
+    await new Promise(resolve => setTimeout(resolve, 20));
     return Response.json([{ id, game_id: id, name: 'Test', screenshots: [] }]);
   });
   const fixtures = [
