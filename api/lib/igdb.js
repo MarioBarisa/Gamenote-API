@@ -1,9 +1,10 @@
-const { job, signal, key, mark, add, failure } = require('./request');
+const { backgroundRequest, job, signal, key, mark, add, failure } = require('./request');
 const permit = require('./permit');
 const { simulate, fixture } = require('./fixture');
 const queue = require('./queue');
 const pending = new Map();
-let batchJobs = 0;
+const jobs = { interactive: 0, secondary: 0, background: 0 };
+const limits = { interactive: 14, secondary: 5, background: 3 };
 let tokenCache;
 let refreshing;
 let throttles = 0;
@@ -93,19 +94,20 @@ async function send(endpoint, body, token) {
   }
 }
 
-async function query(endpoint, body, batch, recheck) {
+async function query(endpoint, body, priority, recheck) {
+  const batch = priority === 'background';
   for (let attempt = 0; attempt < 2; attempt++) {
     signal().throwIfAborted();
     queue.checkPause();
     const token = await getToken();
-    await queue.acquire(batch);
+    const expiresAt = await queue.acquire(priority);
     let lease;
     let pauseMs = 0;
     try {
       signal().throwIfAborted();
       // A lighter read may have been fulfilled by a queued detail expansion.
       if (recheck?.()) return null;
-      lease = await permit.acquire(batch);
+      lease = await permit.acquire(batch, priority === 'interactive' ? expiresAt : 0);
       if (lease) queue.confirmGrant(batch);
       signal().throwIfAborted();
       // Another active response may have started a pause during acquisition.
@@ -115,6 +117,7 @@ async function query(endpoint, body, batch, recheck) {
       // A late rejection cannot invalidate another caller's newer token.
       if (tokenCache === token) tokenCache = undefined;
     } catch (error) {
+      if (error.denied) mark({ rejected: true });
       if (error.status === 429) {
         pauseMs = error.delay || error.retry * 1000;
         if (!error.delay) queue.pause(pauseMs);
@@ -128,21 +131,22 @@ async function query(endpoint, body, batch, recheck) {
   throw failure(502);
 }
 
-async function post(endpoint, body, batch = false, recheck) {
+async function post(endpoint, body, priority = 'interactive', recheck) {
+  if (backgroundRequest()) priority = 'background';
   signal()?.throwIfAborted();
   if (simulate()) return fixture(endpoint, body);
   const id = key(endpoint, body);
   if (pending.has(id)) mark({ cache: 'shared' });
   else {
     // Also bound work waiting for OAuth before queue admission.
-    if (batch ? batchJobs >= 3 : pending.size - batchJobs >= 14) {
+    if (jobs[priority] >= limits[priority]) {
       mark({ rejected: true });
       throw failure(503, 1);
     }
-    if (batch) batchJobs++;
-    pending.set(id, job(() => query(endpoint, body, batch, recheck), () => {
+    jobs[priority]++;
+    pending.set(id, job(() => query(endpoint, body, priority, recheck), () => {
       pending.delete(id);
-      if (batch) batchJobs--;
+      jobs[priority]--;
     }));
   }
   try {

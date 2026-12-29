@@ -1,12 +1,18 @@
 const { performance } = require('node:perf_hooks');
 const { signal, failure, add, mark } = require('./request');
 
-const interactive = [];
-const imports = [];
+// Keep the backlog small. A free slot is chosen at dispatch time, so a new
+// search can pass a waiting import without cancelling work already in flight.
+const lanes = {
+  interactive: { tasks: [], maxWaiting: 6, waitMs: 2000 },
+  secondary: { tasks: [], maxWaiting: 3, waitMs: 2000 },
+  background: { tasks: [], maxWaiting: 2, waitMs: 2000 },
+};
 let nextStart = 0;
 let nextImport = 0;
 let pausedUntil = 0;
 let active = 0;
+let awaitingHints = 0;
 let wake;
 let streak = 0;
 
@@ -27,25 +33,34 @@ function pause(ms) {
   dispatch();
 }
 
+function nextTask(now) {
+  const search = lanes.interactive.tasks[0];
+  const section = lanes.secondary.tasks[0];
+  const batch = lanes.background.tasks[0];
+  if (search && streak < 3) return search;
+  // After three foreground starts, let the oldest eligible lower lane run.
+  if (batch && now >= nextImport && (!section || batch.started < section.started)) return batch;
+  return section || search || batch;
+}
+
 function dispatch() {
   clearTimeout(wake);
   const now = Date.now();
   if (pausedUntil > now) {
-    for (const task of [...interactive, ...imports]) {
-      task.finish(failure(429, Math.ceil((pausedUntil - now) / 1000)));
+    for (const lane of Object.values(lanes)) {
+      for (const task of [...lane.tasks]) task.finish(failure(429, Math.ceil((pausedUntil - now) / 1000)));
     }
     return;
   }
-  if (active >= 8 || (!interactive.length && !imports.length)) return;
-  // Reserve a turn after three interactive starts if an import is eligible.
-  const batch = imports.length && (!interactive.length || (now >= nextImport && streak >= 3));
+  if (active >= 8 || awaitingHints) return;
+  const task = nextTask(now);
+  if (!task) return;
+  const batch = task.priority === 'background';
   const wait = Math.max(nextStart, batch ? nextImport : 0) - now;
   if (wait > 0) {
     wake = setTimeout(dispatch, wait);
     return;
   }
-  const task = batch ? imports[0] : interactive[0];
-  // The event loop may deliver a slot timer before an overdue expiry timer.
   if (performance.now() >= task.expiresAt) {
     task.finish(failure(503, 1));
     return dispatch();
@@ -53,18 +68,24 @@ function dispatch() {
   active++;
   nextStart = now + spacingMs();
   if (batch) nextImport = now + 1000;
-  streak = batch ? 0 : streak + 1;
+  streak = task.priority === 'interactive' ? streak + 1 : 0;
   task.finish();
   dispatch();
 }
 
-// The Redis round trip can vary. Spacing from local dispatch alone lets a
-// fast second reservation reach the primary too early and waste a command.
 function confirmGrant(batch) {
-  const now = Date.now();
-  nextStart = Math.max(nextStart, now + spacingMs());
-  if (batch) nextImport = Math.max(nextImport, now + 1000);
-  // A pending wake will recheck both limits before dispatch.
+  nextStart = Math.max(nextStart, Date.now() + spacingMs());
+  if (batch) nextImport = Math.max(nextImport, Date.now() + 1000);
+  dispatch();
+}
+
+// Hold dispatch during a single Redis recheck. An aborted reader releases
+// the hold immediately instead of blocking the queue until its hint expires.
+function holdForHint() {
+  awaitingHints++;
+  // The caller immediately confirms or releases its local slot, which
+  // restarts dispatch after the spacing or pause has been applied.
+  return () => { awaitingHints--; };
 }
 
 function release() {
@@ -72,19 +93,22 @@ function release() {
   dispatch();
 }
 
-async function acquire(batch) {
-  const queue = batch ? imports : interactive;
+async function acquire(priority) {
+  const { tasks, maxWaiting, waitMs } = lanes[priority];
   const stop = signal();
   stop.throwIfAborted();
   const started = performance.now();
-  const queueTimeoutMs = batch ? 2000 : 800;
+  const expiresAt = started + waitMs;
   try {
     checkPause();
-    // Reject work that cannot start within budget even if the other lane is idle.
     const now = Date.now();
+    // An idle process starts a fresh burst. Old foreground turns must not
+    // give a new import a head start over a newly arrived search.
+    if (!active && now >= nextStart && !Object.values(lanes).some(lane => lane.tasks.length)) streak = 0;
+    const batch = priority === 'background';
     const earliest = Math.max(now, nextStart, batch ? nextImport : 0);
-    const delayMs = earliest - now + queue.length * (batch ? 1000 : spacingMs());
-    if (queue.length >= (batch ? 2 : 6) || delayMs >= queueTimeoutMs) {
+    const delayMs = earliest - now + tasks.length * (batch ? 1000 : spacingMs());
+    if (tasks.length >= maxWaiting || delayMs >= waitMs) {
       throw failure(503, Math.max(1, Math.ceil(delayMs / 1000)));
     }
     await new Promise((resolve, reject) => {
@@ -92,19 +116,20 @@ async function acquire(batch) {
       const timer = setTimeout(() => {
         finish(failure(503, 1));
         dispatch();
-      }, queueTimeoutMs);
+      }, waitMs);
       function finish(error) {
         clearTimeout(timer);
         stop.removeEventListener('abort', abort);
-        queue.splice(queue.indexOf(task), 1);
+        tasks.splice(tasks.indexOf(task), 1);
         if (error) reject(error);
         else resolve();
       }
-      const task = { finish, expiresAt: started + queueTimeoutMs };
-      queue.push(task);
+      const task = { finish, expiresAt, started, priority };
+      tasks.push(task);
       stop.addEventListener('abort', abort, { once: true });
       dispatch();
     });
+    return expiresAt;
   } catch (error) {
     mark({ rejected: true });
     throw error;
@@ -113,4 +138,4 @@ async function acquire(batch) {
   }
 }
 
-module.exports = { acquire, confirmGrant, release, pause, checkPause };
+module.exports = { acquire, confirmGrant, holdForHint, release, pause, checkPause };

@@ -1,4 +1,6 @@
 const { randomUUID } = require('node:crypto');
+const { setTimeout: sleep } = require('node:timers/promises');
+const queue = require('./queue');
 const { add, mark, key, failure, signal } = require('./request');
 
 // One small record per Twitch application. EVAL + TIME + GET (+ SET on
@@ -20,8 +22,18 @@ else
   if state.pause > now then return {429, state.pause - now} end
   local earliest = state.next
   if ARGV[1] == 'batch' then earliest = math.max(earliest, state.batch) end
-  if earliest > now then return {503, earliest - now} end
-  if count >= 7 then return {503, 500} end
+  if count >= 7 then return {503, 500, 'full'} end
+  if earliest > now then
+    -- Stagger one-shot foreground retries across instances. A hint is not
+    -- permission to send: the next EVAL must still check pause and capacity.
+    local hint = math.max(earliest, state.nextHint or 0)
+    if ARGV[1] == 'interactive' and hint - now <= tonumber(ARGV[4] or 0) then
+      state.nextHint = hint + 320
+      redis.call('SET', KEYS[1], cjson.encode(state), 'PX', 12000)
+      return {503, hint - now, 'wait'}
+    end
+    return {503, earliest - now, 'slot'}
+  end
   state.next = now + 280
   if ARGV[1] == 'batch' then state.batch = now + 1000 end
   state.active[id] = now + 11000
@@ -37,7 +49,7 @@ function unavailable() {
   return failure(503, 2);
 }
 
-async function command(action, id, pauseMs = 0) {
+async function command(action, id, pauseMs = 0, budgetMs = 0) {
   const { UPSTASH_REDIS_REST_URL: url, UPSTASH_REDIS_REST_TOKEN: token, IGDB_CLIENT_ID } = process.env;
   if (!/^https:\/\/[a-z0-9-]+\.upstash\.io\/?$/i.test(url) || !token || !IGDB_CLIENT_ID) throw unavailable();
   const controller = new AbortController();
@@ -49,27 +61,30 @@ async function command(action, id, pauseMs = 0) {
     const response = await fetch(url, {
       method: 'POST', redirect: 'error', signal: stop,
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-      body: JSON.stringify(['EVAL', script, '1', scope, action, id, String(pauseMs)]),
+      body: JSON.stringify(['EVAL', script, '1', scope, action, id, String(pauseMs), String(budgetMs)]),
     });
     if (!response.ok) {
       await response.body?.cancel();
       throw unavailable();
     }
     const { result, error } = await response.json();
-    if (error || !Array.isArray(result) || result.length !== 2) throw unavailable();
-    const [status, value] = result;
-    if (status === 200 && value === id) return;
-    if (action !== 'release' && [429,503].includes(status) && Number.isSafeInteger(value) && value > 0) {
-      add('redisCommands', -1);
-      mark({ rejected: true });
-      throw Object.assign(failure(status, Math.ceil(value / 1000)), { denied: true });
-    }
-    throw unavailable();
+    if (error || !Array.isArray(result)) throw unavailable();
+    const [status, value, reason] = result;
+    if (status === 200 && value === id && result.length === 2) return;
+    if (action === 'release' || !Number.isSafeInteger(value) || value <= 0) throw unavailable();
+    const paused = status === 429 && result.length === 2;
+    const busy = status === 503 && result.length === 3 && ['slot', 'wait', 'full'].includes(reason);
+    if (!paused && !busy) throw unavailable();
+    // Only wait hints mutate state. Plain denials omit the fourth command (SET).
+    if (reason !== 'wait') add('redisCommands', -1);
+    add(reason === 'wait' ? 'redisHints' : 'redisDenied');
+    throw Object.assign(failure(status, Math.ceil(value / 1000)), { denied: true, reason, waitMs: value });
   } catch (error) {
     // A disconnected reader is not evidence that the coordinator is down.
     // If Redis granted the abandoned request, its lease still expires.
-    if (action !== 'release') signal().throwIfAborted();
     if (error.denied) throw error;
+    mark({ redisCostEstimated: true });
+    if (action !== 'release') signal().throwIfAborted();
     unavailableUntil = Date.now() + 2000;
     throw unavailable();
   } finally {
@@ -88,19 +103,47 @@ async function release(id, pauseMs) {
   }
 }
 
-async function acquire(batch) {
-  const mode = process.env.IGDB_COORDINATION;
-  if (!mode || mode === 'local') return;
-  if (mode !== 'redis' || Date.now() < unavailableUntil) throw unavailable();
+const maxGrantMs = 90;
+
+async function reserve(action, budgetMs) {
   const id = randomUUID();
   const start = performance.now();
-  await command(batch ? 'batch' : 'interactive', id);
-  // Four 280 ms gaps leave 120 ms for drift. Reject slow round trips.
-  if (performance.now() - start > 90) {
+  await command(action, id, 0, budgetMs);
+  // Four 280 ms gaps leave 120 ms for drift. Never send on a late grant.
+  if (performance.now() - start > maxGrantMs) {
+    add('lateGrants');
+    unavailableUntil = Date.now() + 2000;
     await release(id, 0);
     throw unavailable();
   }
   return id;
+}
+
+async function acquire(batch, expiresAt = 0) {
+  const mode = process.env.IGDB_COORDINATION;
+  if (!mode || mode === 'local') return;
+  if (mode !== 'redis' || Date.now() < unavailableUntil) throw unavailable();
+  const action = batch ? 'batch' : 'interactive';
+  const budgetMs = Math.max(0, Math.floor(expiresAt - performance.now() - maxGrantMs));
+  try {
+    return await reserve(action, budgetMs);
+  } catch (error) {
+    // No polling on capacity, outages, batches or provider backoff.
+    if (batch || error.reason !== 'wait' || error.waitMs > budgetMs) throw error;
+    const waitMs = error.waitMs + 2 + Math.floor(Math.random() * 10);
+    if (performance.now() + waitMs >= expiresAt) throw error;
+    const resume = queue.holdForHint();
+    try {
+      await sleep(waitMs, undefined, { signal: signal() });
+      add('queueMs', waitMs);
+      signal().throwIfAborted();
+      queue.checkPause();
+      if (performance.now() >= expiresAt || Date.now() < unavailableUntil) throw error;
+      return await reserve(action, 0);
+    } finally {
+      resume();
+    }
+  }
 }
 
 module.exports = { acquire, release, script };
