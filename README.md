@@ -1,105 +1,60 @@
-# Gamenote API
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="references/GamenoteBannerDarkMode.png">
+    <img src="references/GamenoteBannerLightMode.png" width="305" alt="Gamenote">
+  </picture>
+</div>
 
-A **drop-in replacement for the RAWG API**, backed by [IGDB](https://api.igdb.com/v4)).
-It returns the exact JSON shapes the two Gamenote clients ( or any other app ) already expect, so both apps keep
-working with **only a `BASE_URL` (and API-key) change** — no logic edits.
+<h2 align="center">Gamenote API</h2>
 
-- Plain Vercel Node serverless functions, CommonJS, **zero npm dependencies** (native `fetch`).
-- Best-effort in-memory cache (warm function instances) keeps us far under Vercel Hobby limits.
-- Simple shared-secret auth so only your clients can call it.
+<p align="center">The shared game catalog for Gamenote on the web and iOS.</p>
 
----
+<p align="center">
+  <a href="https://gamenote.eu">Web app</a> ·
+  <a href="https://github.com/MarioBarisa/GamenoteMobile">iOS app</a> ·
+  <a href="mailto:mario@barisa.me">Feedback</a>
+</p>
 
-## Endpoints (all RAWG-compatible)
+<p align="center">
+  <img src="https://img.shields.io/badge/Node.js-22%2B-339933?logo=nodedotjs&logoColor=white" alt="Node.js 22+">
+  <img src="https://img.shields.io/badge/Vercel-000000?logo=vercel" alt="Vercel">
+  <img src="https://img.shields.io/badge/IGDB-6441A5?logo=twitch&logoColor=white" alt="IGDB">
+</p>
 
-Every endpoint ignores the `key` query param **and repurposes it as your API secret**.
+## From a title to a library entry
 
-| Method & path | What it returns |
-|---|---|
-| `GET /api/health` | `{ "status": "ok" }` |
-| `GET /api/games` | list/search with `search`, `page`, `page_size`, `dates`, `metacritic`, `ordering` |
-| `GET /api/games/:id` | full game details |
-| `GET /api/games/:id/screenshots` | `{ count, results: [{ id, image }] }` |
-| `GET /api/games/:id/game-series` | `{ count, results: [{ id, name, released, background_image }] }` |
-| `GET /api/games/match?title=…&year=2015` | migration helper → best IGDB id (optional) |
+When you search for a game, open its page or add it to your library, Gamenote API brings together the details from [IGDB](https://www.igdb.com/). Both apps use the same game IDs, so a title has the same cover, release date and platforms wherever you find it.
 
-Ignored/mapped query params on `/api/games`:
+- **[Gamenote for the web](https://github.com/MarioBarisa/Gamenote)** uses the catalog for search, game pages and shared libraries. During a Steam or PlayStation import, it also helps match titles to games.
+- **[Gamenote for iOS](https://github.com/MarioBarisa/GamenoteMobile)** uses the hosted catalog for search, previews, screenshots and browsing a series. The app can also connect to IGDB directly in local mode.
 
-- `ordering=-metacritic \| -released \| -added \| metacritic \| released \| added`
-- `dates=YYYY-MM-DD,YYYY-MM-DD`
-- `metacritic=min,max` (min and/or max)
+The API can also suggest similar games, compare estimated completion times and look up co-op options across platforms. Your own playtime, notes and ratings stay in your library.
 
----
+## How it fits together
 
-## Setup
-
-### 1. Get IGDB credentials
-1. Create a Twitch app at <https://dev.twitch.tv/console/apps> (set a localhost redirect).
-2. The app gives you a **Client ID** and **Client Secret**; grant it the **IGDB API** access.
-
-### 2. Environment variables
-```
-IGDB_CLIENT_ID=
-IGDB_CLIENT_SECRET=
-API_SECRET=<openssl rand -hex 32>
+```mermaid
+flowchart LR
+    Web[Gamenote Web] --> Netlify[Netlify proxy]
+    Netlify --> API[Gamenote API on Vercel]
+    iOS[Gamenote for iOS] -->|Hosted catalog| API
+    API -->|Game data| IGDB[IGDB]
+    API -->|Access token| Twitch[Twitch OAuth]
 ```
 
-`API_SECRET` is the shared secret your clients will send as their API key.
+The API reuses recent results and shares identical requests, so opening the same game again can skip a trip to IGDB.
 
----
+[API reference](API.md) · [Setup, testing and operations](OPERATIONS.md)
 
-## Local dev & smoke test
+## License
 
-```bash
-export IGDB_CLIENT_ID=...
-export IGDB_CLIENT_SECRET=...
-export API_SECRET=...
-node scripts/smoke.js "The Witcher 3"
-```
+[PolyForm Noncommercial 1.0.0](LICENSE) covers the code. You may fork, modify, and self-host it for noncommercial use. Include the license or its URL and the required copyright notice when sharing copies.
 
-This hits the real IGDB API and prints the exact JSON for every endpoint so you can
-verify the contract before deploying.
+## Copyright
 
----
+**Brand and artwork** are excluded from the [code license](LICENSE). Mario Bariša reserves all rights to the Gamenote name, logo, Lea mascot, and original graphics. Derivative projects must use a different name and their own artwork. Third-party licenses still apply.
 
-## Deploy to Vercel
+Copyright © 2026–2027 Mario Bariša
 
-```bash
-vercel                       # link to a Vercel project
-vercel env add API_SECRET production
-vercel env add API_SECRET preview
-vercel env add IGDB_CLIENT_ID production
-vercel env add IGDB_CLIENT_SECRET production
-vercel env add IGDB_CLIENT_ID preview
-vercel env add IGDB_CLIENT_SECRET preview
-vercel --prod
-```
-
-`vercel.json` routes every `/api/*` request to the single `api/index.js` function,
-so the API lives at:
-
-```
-https://<your-project>.vercel.app/api
-```
-
----
-
-## Project layout
-
-```
-api/
-  index.js                      single catch-all router (all endpoints)
-  lib/
-    igdb.js                     IGDB token manager + POST helper
-    map.js                      IGDB object -> RAWG shape
-    cache.js                    Map + TTL
-    images.js                   IGDB CDN URL builders
-    cors.js                     CORS + response helpers
-    auth.js                     shared-secret auth
-scripts/
-  smoke.js                      live endpoint test harness
-```
-
-Routing is done inside `api/index.js` from the URL path (no reliance on Vercel's
-dynamic-route param injection). `vercel.json` points one explicit route at it:
-`^/api(/.*)?$` -> `api/index.js`.
+<p align="center">
+  <img src="references/lea-wishlist.webp" width="138" alt="Lea holding a pixel heart">
+</p>
