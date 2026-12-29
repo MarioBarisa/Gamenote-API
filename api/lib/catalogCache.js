@@ -23,19 +23,25 @@ async function access(run) {
   }
 }
 
-function read(id, map) {
-  return access(async runtime => {
-    const json = await runtime.get(key('details', id));
-    const size = typeof json === 'string' ? Buffer.byteLength(json) : 0;
+async function read(id, map) {
+  const json = await access(async runtime => {
+    const data = await runtime.get(key('details', id));
+    const size = typeof data === 'string' ? Buffer.byteLength(data) : 0;
     add('readUnits', Math.max(1, Math.ceil(size / 8192)));
-    if (!size || size > maxBytes) return;
-    const record = JSON.parse(json);
-    const { schema, fetchedAt, freshUntil, hardUntil, value } = record;
+    if (size && size <= maxBytes) return data;
+  });
+  if (!json) return;
+
+  // A malformed entry affects one game. Only SDK failures open the circuit.
+  try {
+    const { schema, fetchedAt, freshUntil, hardUntil, value } = JSON.parse(json);
     if (schema !== 2 || !Number.isSafeInteger(fetchedAt) || fetchedAt > Date.now() ||
         hardUntil !== fetchedAt + hardMs || freshUntil !== fetchedAt + freshMs ||
         hardUntil <= Date.now() || value?.id !== id || !Array.isArray(value.screenshots)) return;
     return { fetchedAt, value: map(value) };
-  });
+  } catch {
+    mark({ invalidL2: true });
+  }
 }
 
 function write(id, row, fetchedAt) {

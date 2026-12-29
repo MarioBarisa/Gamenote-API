@@ -1,6 +1,7 @@
 // Optional IGDB reads. No new fields, queries or response rules on legacy routes.
 const igdb = require('./igdb');
 const { createCache } = require('./cache');
+const { mark } = require('./request');
 const { parseIds } = require('./params');
 const { sendJson, unavailable } = require('./cors');
 const { cover, image, screenshot } = require('./images');
@@ -154,6 +155,9 @@ async function read(spec, ids) {
   const missing = ids.filter(id => found.get(id) === null).sort((a, b) => a - b);
   if (missing.length) {
     const body = `fields ${spec.fields.join(',')}; where ${spec.id} = (${missing.join(',')}); limit ${missing.length};`;
+    if (missing.length < ids.length) mark({ cache: 'partial' });
+    // Timestamp before I/O. Overlapping batches can finish out of order.
+    const fetchedAt = Date.now();
     let rows;
     try {
       rows = await igdb.post(spec.endpoint, body);
@@ -172,12 +176,18 @@ async function read(spec, ids) {
       return spec.map(row);
     });
     // Validate the entire response before publishing even one row.
+    const freshMs = spec.ttl === 6 * HOUR ? 2 * HOUR : 12 * HOUR;
     for (const item of items) {
       const id = item.id;
-      cache.set(key(id), item, spec.ttl === 6 * HOUR ? 2 * HOUR : 12 * HOUR, spec.ttl);
+      cache.set(key(id), item, freshMs, spec.ttl, fetchedAt);
       found.set(id, item);
     }
-    for (const id of expected) cache.set(key(id), false, 120000);
+    for (const id of expected) {
+      // A newer detail may have filled the same ID while this batch waited.
+      const current = cache.record(key(id));
+      if (current && current.fetchedAt >= fetchedAt) found.set(id, current.value);
+      else cache.set(key(id), false, 120000, 120000, fetchedAt);
+    }
   }
   return ids.map(id => found.get(id)).filter(Boolean);
 }

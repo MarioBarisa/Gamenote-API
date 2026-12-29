@@ -30,15 +30,37 @@ function overview(row) {
 }
 
 function publish(id, result, fetchedAt) {
+  cache.remove('gameOnly:' + id);
+  const current = cache.record('shots:' + id);
+  // A fresh standalone gallery may be newer than a regional detail record.
+  // Keep the older detail age so combining the two never extends either TTL.
+  if (current && current.fetchedAt > fetchedAt) result = { ...result, screenshots: current.value };
+  else cache.set('shots:' + id, result.screenshots, freshMs, hardMs, fetchedAt);
   cache.set('details:' + id, result, freshMs, hardMs, fetchedAt);
-  cache.set('shots:' + id, result.screenshots, freshMs, hardMs, fetchedAt);
+  return result;
+}
+
+function rememberMissing(id, fetchedAt) {
+  cache.remove('gameOnly:' + id);
+  cache.set('details:' + id, false, 120000, 120000, fetchedAt);
+  cache.remove('shots:' + id);
+}
+
+function storeResult(row, result, fetchedAt) {
+  if (Array.isArray(row.screenshots)) return publish(row.id, result, fetchedAt);
+  // Missing expansions are common. Reuse just the legacy game, without making
+  // an empty gallery authoritative for overview, imports or standalone reads.
+  cache.set('gameOnly:' + row.id, result.game, freshMs, freshMs, fetchedAt);
+  const known = cache.get('shots:' + row.id);
+  return known ? { ...result, screenshots: known } : result;
 }
 
 async function load(id) {
   const key = 'details:' + id;
   const entry = await regional.read(id, overview);
   signal().throwIfAborted();
-  if (entry) {
+  const localGame = cache.record('gameOnly:' + id);
+  if (entry && (!localGame || entry.fetchedAt > localGame.fetchedAt)) {
     publish(id, entry.value, entry.fetchedAt);
     const value = cache.get(key);
     if (value) {
@@ -51,17 +73,13 @@ async function load(id) {
     const rows = await igdb.post('games', `fields ${DETAIL_FIELDS}; where id = ${id}; limit 1;`);
     signal().throwIfAborted();
     if (!rows.length) {
-      cache.set(key, false, 120000);
+      rememberMissing(id, fetchedAt);
       return null;
     }
     if (rows.length !== 1 || rows[0].id !== id) throw failure(502);
     const row = rows[0];
-    const result = overview(row);
-    // An omitted expansion cannot establish that the gallery is empty.
-    if (Array.isArray(row.screenshots)) {
-      publish(id, result, fetchedAt);
-      await regional.write(id, row, fetchedAt);
-    }
+    const result = storeResult(row, overview(row), fetchedAt);
+    if (Array.isArray(row.screenshots)) await regional.write(id, row, fetchedAt);
     return result;
   } catch (error) {
     const stale = cache.stale(key);
@@ -95,9 +113,9 @@ async function loadBatch(ids) {
     found.set(row.id, overview(row));
   }
   for (const row of rows) {
-    if (Array.isArray(row.screenshots)) publish(row.id, found.get(row.id), fetchedAt);
+    found.set(row.id, storeResult(row, found.get(row.id), fetchedAt));
   }
-  for (const id of expected) cache.set('details:' + id, false, 120000);
+  for (const id of expected) rememberMissing(id, fetchedAt);
   return found;
 }
 
@@ -115,6 +133,7 @@ async function readMany(ids, batch) {
   }
   if (joins.size) mark({ cache: 'shared' });
   if (missing.length) {
+    if (found.size || joins.size) mark({ cache: 'partial' });
     // Keep room for interactive IDs even during a burst of 25-game imports.
     if (active.size + missing.length > (batch ? 75 : 100)) {
       mark({ rejected: true });
@@ -162,6 +181,10 @@ async function handleMetadata(req, res) {
 }
 
 async function handleGame(res, id, combined) {
+  if (!combined) {
+    const game = cache.get('gameOnly:' + id);
+    if (game) return sendJson(res, game);
+  }
   try {
     const result = await read(id);
     if (!result) return sendJson(res, { detail: 'Not found' }, 404);
@@ -181,8 +204,13 @@ async function handleScreenshots(res, id) {
       mark({ cache: 'l1' });
       return sendJson(res, cached);
     }
-    if (active.has(id)) await read(id);
-    const page = cache.get(key) || cache.get('details:' + id)?.screenshots;
+    if (active.has(id)) {
+      const result = await read(id);
+      if (!result) return sendJson(res, gallery([]));
+    }
+    const detail = cache.get('details:' + id);
+    if (detail === false) return sendJson(res, gallery([]));
+    const page = cache.get(key) || detail?.screenshots;
     if (page) return sendJson(res, page);
     const fetchedAt = Date.now();
     const body = `fields screenshots.id, screenshots.image_id; where id = ${id}; limit 1;`;
@@ -193,8 +221,16 @@ async function handleScreenshots(res, id) {
       return sendJson(res, ready);
     }
     const row = rows[0];
+    if (rows.length > 1 || (row && row.id !== id) || row?.screenshots === null) throw failure(502);
     const result = gallery(row?.screenshots ?? []);
-    if (row?.id === id && Array.isArray(row.screenshots)) cache.set(key, result, freshMs, hardMs, fetchedAt);
+    // A detail read that started later may already have confirmed absence.
+    const detailRecord = cache.record('details:' + id);
+    if (detailRecord?.value === false && detailRecord.fetchedAt >= fetchedAt) {
+      return sendJson(res, gallery([]));
+    }
+    const newer = cache.record(key);
+    if (newer && newer.fetchedAt > fetchedAt) return sendJson(res, newer.value);
+    if (Array.isArray(row?.screenshots)) cache.set(key, result, freshMs, hardMs, fetchedAt);
     return sendJson(res, result);
   } catch (error) {
     const stale = cache.stale(key);
