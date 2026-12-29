@@ -17,6 +17,7 @@ const { handlePreflight, sendJson, fallback } = require('./lib/cors');
 const { authenticate } = require('./lib/auth');
 const igdb = require('./lib/igdb');
 const cache = require('./lib/cache');
+const { handleGame, handleScreenshots } = require('./lib/details');
 const { handleInsights } = require('./lib/insights');
 const { cover } = require('./lib/images');
 const { toListItem, dateFromUnix } = require('./lib/map');
@@ -48,7 +49,7 @@ function toUnix(dateStr) {
 const LIST_FIELDS =
   'name, cover.image_id, first_release_date, aggregated_rating, rating, ' +
   'genres.id, genres.name, screenshots.id, screenshots.image_id';
-const LIST_TTL = 2 * 60 * 60 * 1000;
+const LIST_TTL = 10 * 60000;
 
 function orderingClause(raw) {
   const desc = raw.startsWith('-');
@@ -104,21 +105,19 @@ async function handleGames(req, res) {
       previous: null,
       results: (rows || []).map(toListItem),
     };
-    cache.set(cacheKey, payload, LIST_TTL);
+    cache.set(cacheKey, payload, LIST_TTL, 3 * LIST_TTL);
     return sendJson(res, payload);
   } catch (err) {
+    const stale = cache.stale(cacheKey);
+    if (stale) return sendJson(res, stale);
     fallback(res, err);
     return sendJson(res, { count: 0, next: null, previous: null, results: [] });
   }
 }
 
-// ---------- details ----------
-
-const { handleGame, handleScreenshots } = require('./lib/details');
-
 // ---------- series ----------
 
-const SERIES_TTL = 7 * 24 * 60 * 60 * 1000;
+const SERIES_TTL = 12 * 60 * 60 * 1000;
 const SERIES_FIELDS = 'id, name, cover.image_id, first_release_date';
 
 function byReleasedDesc(a, b) {
@@ -182,9 +181,11 @@ async function handleSeries(req, res, id) {
         }))
         .sort(byReleasedDesc),
     };
-    cache.set(cacheKey, payload, SERIES_TTL);
+    cache.set(cacheKey, payload, SERIES_TTL, SERIES_TTL * 2);
     return sendJson(res, payload);
   } catch (err) {
+    const stale = cache.stale(cacheKey);
+    if (stale) return sendJson(res, stale);
     fallback(res, err);
     return sendJson(res, { count: 0, results: [] });
   }
@@ -241,9 +242,11 @@ async function handleMatch(req, res) {
       released: best.g.first_release_date ? new Date(best.g.first_release_date * 1000).toISOString().slice(0, 10) : null,
       score: Number(best.score.toFixed(2)),
     };
-    cache.set(cacheKey, result, 3600000);
+    cache.set(cacheKey, result, 3600000, 6 * 3600000);
     return sendJson(res, result);
   } catch (err) {
+    const stale = cache.stale(cacheKey);
+    if (stale) return sendJson(res, stale);
     fallback(res, err);
     return sendJson(res, { id: null, name: null, released: null, score: 0 });
   }

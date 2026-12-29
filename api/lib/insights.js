@@ -146,12 +146,22 @@ function insights(keys) {
 // A detail request and an overlapping batch can reuse individual cached rows.
 // Canonicalize cold queries but always return rows in first-requested order.
 async function read(spec, ids) {
-  const key = id => spec.key + ':' + id;
+  const key = id => 'v2:' + spec.key + ':' + id;
   const found = new Map(ids.map(id => [id, cache.get(key(id))]));
-  const missing = ids.filter(id => !found.get(id)).sort((a, b) => a - b);
+  const missing = ids.filter(id => found.get(id) === null).sort((a, b) => a - b);
   if (missing.length) {
     const body = `fields ${spec.fields.join(',')}; where ${spec.id} = (${missing.join(',')}); limit ${missing.length};`;
-    const rows = await (ids.length > 1 && spec !== times ? igdb.post(spec.endpoint, body, true) : igdb.post(spec.endpoint, body));
+    let rows;
+    try {
+      rows = await igdb.post(spec.endpoint, body);
+    } catch (error) {
+      for (const id of missing) {
+        const stale = cache.stale(key(id));
+        if (!stale) throw error;
+        found.set(id, stale);
+      }
+      return ids.map(id => found.get(id)).filter(Boolean);
+    }
     const expected = new Set(missing);
     const items = rows.map(row => {
       const id = row[spec.id];
@@ -161,9 +171,10 @@ async function read(spec, ids) {
     // Validate the entire response before publishing even one row.
     for (const item of items) {
       const id = item.id;
-      cache.set(key(id), item, spec.ttl);
+      cache.set(key(id), item, spec.ttl === 6 * HOUR ? 2 * HOUR : 12 * HOUR, spec.ttl);
       found.set(id, item);
     }
+    for (const id of expected) cache.set(key(id), false, 120000);
   }
   return ids.map(id => found.get(id)).filter(Boolean);
 }
@@ -193,7 +204,8 @@ async function handleInsights(req, res, segments) {
   try {
     const results = await read(spec, ids);
     if (batch) {
-      const missing = ids.filter(key => !results.some(row => row.id === key));
+      const present = new Set(results.map(row => row.id));
+      const missing = ids.filter(id => !present.has(id));
       return sendJson(res, { count: results.length, results, missing });
     }
     if (!results.length) return sendJson(res, { detail: 'No data available' }, 404);

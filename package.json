@@ -7,5 +7,8 @@
     "test": "node --test test/*.test.js",
     "smoke": "node scripts/smoke.js",
     "check": "find api scripts test -name '*.js' -not -path '*/node_modules/*' | xargs -I{} node --check {}"
+  },
+  "dependencies": {
+    "@vercel/functions": "4.0.8"
   }
 }

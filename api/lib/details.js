@@ -13,7 +13,8 @@ const { sendJson, fallback, unavailable } = require('./cors');
 const { screenshot } = require('./images');
 const { toDetails } = require('./map');
 const active = new Map();
-const ttlMs = 6 * 3600000;
+const regional = require('./catalogCache');
+const { freshMs, hardMs } = regional;
 
 function gallery(shots) {
   if (!Array.isArray(shots) || shots.some(s => !Number.isSafeInteger(s?.id) || s.id <= 0 ||
@@ -26,24 +27,50 @@ function overview(row) {
   return { game: toDetails(row), screenshots: gallery(row.screenshots ?? []) };
 }
 
+function publish(id, result, fetchedAt) {
+  cache.set('details:' + id, result, freshMs, hardMs, fetchedAt);
+  cache.set('shots:' + id, result.screenshots, freshMs, hardMs, fetchedAt);
+}
+
 async function load(id) {
-  const rows = await igdb.post('games', `fields ${DETAIL_FIELDS}; where id = ${id}; limit 1;`);
+  const key = 'details:' + id;
+  const entry = await regional.read(id, overview);
   signal().throwIfAborted();
-  if (!rows.length) return null;
-  if (rows.length !== 1 || rows[0].id !== id) throw failure(502);
-  const row = rows[0];
-  const result = overview(row);
-  // An omitted expansion is usable for display but cannot prove absence.
-  if (Array.isArray(row.screenshots)) {
-    cache.set('details:' + id, result, ttlMs);
-    if (!cache.get('shots:' + id)) cache.set('shots:' + id, result.screenshots, ttlMs);
+  if (entry) {
+    publish(id, entry.value, entry.fetchedAt);
+    const value = cache.get(key);
+    if (value) {
+      mark({ cache: 'l2' });
+      return value;
+    }
   }
-  return result;
+  try {
+    const fetchedAt = Date.now();
+    const rows = await igdb.post('games', `fields ${DETAIL_FIELDS}; where id = ${id}; limit 1;`);
+    signal().throwIfAborted();
+    if (!rows.length) {
+      cache.set(key, false, 120000);
+      return null;
+    }
+    if (rows.length !== 1 || rows[0].id !== id) throw failure(502);
+    const row = rows[0];
+    const result = overview(row);
+    // An omitted expansion cannot establish that the gallery is empty.
+    if (Array.isArray(row.screenshots)) {
+      publish(id, result, fetchedAt);
+      await regional.write(id, row, fetchedAt);
+    }
+    return result;
+  } catch (error) {
+    const stale = cache.stale(key);
+    if (stale) return stale;
+    throw error;
+  }
 }
 
 function read(id) {
   const cached = cache.get('details:' + id);
-  if (cached) {
+  if (cached !== null) {
     mark({ cache: 'l1' });
     return cached;
   }
@@ -78,12 +105,15 @@ async function handleScreenshots(res, id) {
     if (active.has(id)) await read(id);
     const page = cache.get(key) || cache.get('details:' + id)?.screenshots;
     if (page) return sendJson(res, page);
+    const fetchedAt = Date.now();
     const rows = await igdb.post('games', `fields screenshots.id, screenshots.image_id; where id = ${id}; limit 1;`);
     const row = rows[0];
     const result = gallery(row?.screenshots ?? []);
-    if (row?.id === id && Array.isArray(row.screenshots)) cache.set(key, result, ttlMs);
+    if (row?.id === id && Array.isArray(row.screenshots)) cache.set(key, result, freshMs, hardMs, fetchedAt);
     return sendJson(res, result);
   } catch (error) {
+    const stale = cache.stale(key);
+    if (stale) return sendJson(res, stale);
     fallback(res, error);
     return sendJson(res, gallery([]));
   }
