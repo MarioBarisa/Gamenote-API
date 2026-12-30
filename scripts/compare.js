@@ -245,7 +245,7 @@ function model(gap, budgetMs) {
 // Twenty simultaneous requests with 20 ms responses and no competing work.
 // Validate the selected policy separately in test/pressure.test.js.
 function coldSearchModel(budgetMs) {
-  const starts = Array.from({ length: 7 }, (_,i) => i*310).filter(t => t < budgetMs);
+  const starts = Array.from({ length: 20 }, (_,i) => i*310).filter(t => t < budgetMs);
   const times = starts.map(t => t + 20);
   report({ model: '20 searches', budgetMs, useful: times.length, rejected: 20-times.length,
     p50: percentile(times,50), p95: percentile(times,95), p99: percentile(times,99) });
@@ -265,7 +265,7 @@ async function hundred(request) {
 }
 
 async function main() {
-  for (const budget of [800,1500,2000]) {
+  for (const budget of [800,1500,2000,8000]) {
     coldSearchModel(budget);
     for (const gap of [350,310,280,0]) model(gap, budget);
   }
@@ -277,7 +277,7 @@ async function main() {
     await burst(reviewed, 'reviewed', 3);
     await compare(reviewed,'reviewed',['web','mobile','overview']);
   }
-  await burst(current, 'working tree', 5);
+  await burst(current, 'working tree', 20);
   await hundred(current);
   await compare(current,'working tree',['web','mobile','overview']);
 }

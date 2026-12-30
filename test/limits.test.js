@@ -41,7 +41,8 @@ test('queue sheds requests, removes cancelled work and aborts a slow response bo
     }) };
   });
   const control = new AbortController();
-  const work = Array.from({ length: 10 }, (_, i) =>
+  // Exceed the bounded detail queue even after allowing concurrent saves.
+  const work = Array.from({ length: 20 }, (_, i) =>
     request('games/' + (700+i) + '/overview', {}, { signal: control.signal }));
   await sleep(420);
   control.abort();

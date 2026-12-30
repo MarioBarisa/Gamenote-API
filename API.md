@@ -33,6 +33,64 @@ proposals are separate client changes. They preserve previous results during
 a temporary search failure. The deployed apps do not acquire that behavior
 by updating this API alone.
 
+## Display a catalog game in one client request
+
+Use `GET /api/games/1942?include=display` for the existing detail route.
+The response has every original game field plus **one** property named
+`display`. For a screen that needs the gallery, prefer
+`GET /api/games/1942/overview?include=display`. This returns
+`{game, screenshots, display}`. The object under `game` is unchanged.
+
+```sh
+curl -fsS -H "Authorization: Bearer $API_SECRET" \
+  "$BASE_URL/api/games/1942/overview?include=display"
+```
+
+The following is just the extra property. Values are illustrative.
+
+```json
+{
+  "display": {
+    "profile": {
+      "engines": [{"id":12,"name":"Example Engine"}],
+      "modes": [], "perspectives": [], "themes": [], "platforms": [],
+      "type": "Main Game",
+      "ratings": {"critics":86,"critics_count":24,"players":90,"players_count":310}
+    },
+    "similar": {"count":0,"results":[]},
+    "time_to_beat": {
+      "id":1942,"main_seconds":10800,"main_extra_seconds":18000,
+      "completionist_seconds":36000,"submissions":42
+    },
+    "unavailable": []
+  }
+}
+```
+
+- `display` selects `profile,similar,time-to-beat`. Choose a subset such as
+  `include=profile,similar` or add any [metadata group](#selected-metadata)
+  such as `include=display,media`. Unselected sections stay out of the response.
+  Selection names are case-sensitive. Duplicate names inside a list cost nothing.
+- A confirmed lack of time estimates returns `time_to_beat: null`. No
+  recommendations returns `similar: {count:0,results:[]}`. If a section
+  fails temporarily, its value is `null` and `unavailable` lists its selection
+  name, for example `["time-to-beat"]`. Keep the game on screen. Once the
+  base is available, supplemental queries get up to 1.5 s within the
+  overall deadline. An explicit expanded request that cannot obtain the
+  game returns an error. A missing game returns 404 without a duration read.
+- Without `include`, the API issues no new queries for screen data. Loading
+  the home page, searching, matching, importing, saving and reading the
+  library need no changes. The server cannot infer the purpose of two
+  identical requests. Only ask for display when showing a catalog game.
+  Pass the original fields to existing save mappers. Keep `display` in
+  screen state. Never copy completion estimates into personal `play_time`.
+- Web's current Netlify proxy rejects `include`. A future Web release can
+  allow it specifically for numeric game details, then render the new fields.
+  For the combined version, allow the `overview` path too. The Mobile hosted
+  client can send the query directly and should keep the selected sections
+  distinct from its existing ID-only detail cache. Neither client displays
+  these sections automatically after the API upgrade.
+
 ## Completion time
 
 `GET /api/games/:id/time-to-beat` returns the following shape. Values here
@@ -136,8 +194,12 @@ requested data. If every ID is missing, the batch still returns HTTP 200.
 All paths below start with `/api`. Use GET with an optional trailing slash.
 Only the query names documented for the route and the legacy `key` are accepted.
 Send each once. Both client and catalog IDs must be distinguished from account
-identifiers. Game IDs match `[1-9][0-9]{0,9}`. Titles and searches accept up
-to 250 characters without control characters. The batch limit is 25 input
+identifiers. New paths, expanded reads and batch IDs use `[1-9][0-9]{0,9}`.
+Original detail, gallery and series links also accept leading zeros in
+positive safe integers up to 80 decimal digits. Match titles accept up to
+250 UTF-16 code units. Direct searches accept up to 2,048 and Web's proxy
+allows 250. Tabs and line breaks in pasted search text and titles become
+spaces. Other ASCII control characters are rejected. The batch limit is 25 input
 IDs including duplicates, at most 274 characters excluding URL encoding.
 Group selections are case-sensitive, comma-separated and at most 100 characters.
 
@@ -150,6 +212,8 @@ get_catalog 'games?search=Example&page=1&page_size=20'
 get_catalog 'games?dates=2025-01-01,2025-12-31&ordering=-metacritic&metacritic=75,100'
 get_catalog 'games/match?title=Example&year=2025'
 get_catalog games/1942
+get_catalog 'games/1942?include=display'
+get_catalog 'games/1942/overview?include=profile,similar'
 get_catalog games/1942/screenshots
 get_catalog games/1942/game-series
 get_catalog games/1942/overview
@@ -173,12 +237,15 @@ get_catalog 'games/batch?ids=1942,1020&include=releases,multiplayer'
 ```
 
 - `/games/match` takes a required nonblank `title` and optional four-digit `year`.
+  A Web migration may supply a release prefix like `TBD`. A prefix of up
+  to four characters is ignored unless all four characters are digits.
   Example result `{"id":1942,"name":"Example","released":"2025-01-01","score":4.79}`.
   A failed match has null ID, name and release and score 0. Review ambiguous
   editions manually. Scores are heuristic and can exceed 1.
 - `/games/:id/overview` combines the unchanged `/games/:id` body under
   `game` with the unchanged `/games/:id/screenshots` body under `screenshots`.
-  Use it for preview, details and save. No series or optional group is loaded.
+  Use it for preview, details and save. Without `include` no optional group
+  is loaded. Series always uses its own path.
   The example includes all legacy game fields.
 
 ```json
@@ -209,6 +276,8 @@ gallery or display as empty without establishing a cached absence.
 Legacy details can still cache the game alone for six hours. A malformed
 image fails the combined read with 502. A legacy reader of the same valid
 game still gets its normal 200 body. No incomplete gallery is cached.
+The original screenshots route can return usable URLs even when the
+provider has omitted some screenshot IDs. An invalid ID is left out.
 If any expansion in a batch is malformed, the batch fails without publishing
 partial results or missing IDs. Preserve saved images on empty or failed
 refresh until verified.
@@ -262,12 +331,21 @@ after 401, subject to the same deadline and a new permit.
 | /games/:id/screenshots | games | 1 / 0 | 6 / 24 h | empty 200 |
 | /games/:id/game-series | games | 1–3 / 0 | 12 / 24 h | empty 200 |
 | /games/:id/overview | games | 1 / 0 | 6 / 24 h | explicit error |
+| /games/:id or /overview with `include=display` | games + game_time_to_beats | 2 / 0 by default | per section | explicit base error or partial display |
 | /games/metadata | games | 1 / 0 | 6 / 24 h per ID | explicit error |
 | /games/:id/time-to-beat | game_time_to_beats | 1 / 0 | 12 / 24 h | explicit error |
 | /games/durations | game_time_to_beats | 1 / 0 | 12 / 24 h | explicit error |
 | /games/:id/similar | games | 1 / 0 | 12 / 24 h | explicit error |
 | /games/:id/insights | games | 1 / 0 | 2 / 6 h | explicit error |
 | /games/batch | games | 1 / 0 | 2 / 6 h | explicit error |
+
+For a cold display the default path selects all game fields in one POST
+and looks up completion time separately. Omitting `time-to-beat` removes
+the second POST. A base refresh, an in-flight base read or an enabled
+regional cache can separate the base and optional game queries (up to
+three data POSTs including duration). A fully warm display costs zero.
+An expanded response never becomes a stored game. The API caches only
+its regular base projection and individual sections.
 
 Series can read relationship IDs and then games if expansion is empty.
 A standalone gallery can reuse a complete detail expansion, including an
@@ -281,9 +359,10 @@ Freshness expires before the hard limit to allow stale data during failures.
 
 | Class | Default calls | Scheduling |
 |---|---|---|
-| Interactive | List and search, details, overview | First choice for cold reads |
-| Secondary | Screenshots, series, similar, insights, single duration | Fills available slots and shares fair turns |
-| Background | Match, metadata, batch, durations, explicitly tagged imports | At most one start per second in the coordination scope |
+| Search | List and search | Foreground, up to 8 s queued |
+| Interactive | Details, overview | Foreground, up to 6 s queued |
+| Secondary | Match, screenshots, series, optional game fields, single duration | Shared turns, up to 8 s queued |
+| Background | Metadata, batch, durations, explicitly tagged imports | Up to 2 s queued and at most one start per second in the coordination scope |
 
 An importer can send `X-Gamenote-Work: import` on shared routes for the
 entire lookup, including title search and details. It only lowers priority.

@@ -3,8 +3,12 @@
 
 const CDN = 'https://images.igdb.com/igdb/image/upload';
 
+function validImageId(value) {
+  return typeof value === 'string' && /^[\w-]+$/.test(value);
+}
+
 function image(imageId, size) {
-  if (!imageId) return null;
+  if (!validImageId(imageId)) return null;
   return `${CDN}/t_${size}/${imageId}.jpg`;
 }
 
@@ -18,4 +22,4 @@ function screenshot(imageId) {
   return image(imageId, '1080p');
 }
 
-module.exports = { image, cover, screenshot };
+module.exports = { image, cover, screenshot, validImageId };

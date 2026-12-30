@@ -31,21 +31,27 @@ test('20 cold searches and ten importers retain priority, limits and a usable ho
     await drain();
   }
   assert.deepEqual(starts, [
-    [0, 'search'], [310, 'search'], [620, 'search'], [930, 'import'],
-    [1240, 'search'], [1550, 'search'], [1860, 'search'],
+    [0, 'search'], [310, 'search'], [620, 'search'], [930, 'search'],
+    [1240, 'search'], [1550, 'import'], [1860, 'search'],
   ]);
-  const rejected = (await Promise.all(searches)).filter(r => r.headers['X-Gamenote-Fallback']);
-  assert.equal(rejected.length, 14);
-  assert.ok(rejected.every(r => r.status === 200 && Number(r.headers['Retry-After']) > 0));
+  // A legacy client cannot distinguish saturation from an empty catalog.
+  // Keep the remaining searches queued instead of dropping them at 2 s.
+  for (let ms = 2000; ms < 7500; ms += 10) {
+    t.mock.timers.tick(10);
+    await drain();
+  }
+  const results = await Promise.all(searches);
+  assert.ok(results.every(r => r.status === 200 && r.data.count === 1 && !r.headers['X-Gamenote-Fallback']));
+  assert.equal(starts.at(-1)[0], 6200);
   const replies = await Promise.all(imports);
   assert.equal(replies.filter(r => r.status === 200 && r.data.count === 25).length, 1);
   assert.equal(replies.filter(r => r.status === 503 && Number(r.headers['Retry-After']) > 0).length, 9);
   assert.equal((await batch(0)).data.count, 25);
   assert.equal((await request('games/10000/overview')).status, 200);
-  assert.equal(starts.length, 7);
+  assert.equal(starts.length, 21);
   t.mock.timers.tick(3000);
   await drain();
-  assert.equal(starts.length, 7);
+  assert.equal(starts.length, 21);
   assert.equal((await batch(9)).data.count, 25);
-  assert.equal(starts.length, 8);
+  assert.equal(starts.length, 22);
 });

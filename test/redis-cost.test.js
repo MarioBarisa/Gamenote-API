@@ -126,3 +126,34 @@ test('queued denials never contact Redis, a second EVAL observes a newly shared 
   assert.deepEqual(calls, ['interactive','interactive']);
   assert.equal(sends.length, 0);
 });
+
+test('split Mobile sections get one short shared-slot hint, imports skip it', async t => {
+  let now = Date.now() + 400000;
+  t.mock.method(Date, 'now', () => now);
+  const budgets = [];
+  let sends = 0;
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(global, 'fetch', async (url, { body }) => {
+    if (url.includes('oauth2')) return Response.json({ access_token: 'fixture', expires_in: 3600 });
+    if (url.includes('upstash')) {
+      const [, , , , action, id, , budget] = JSON.parse(body);
+      if (action === 'release') return Response.json({ result: [200, id] });
+      budgets.push(Number(budget));
+      if (action === 'batch') return Response.json({ result: [503, 280, 'slot'] });
+      return Response.json({ result: Number(budget) > 0 ? [503, 5, 'wait'] : [200, id] });
+    }
+    sends++;
+    const shots = [{ id: 8, image_id: 'photo' }];
+    return Response.json([{ id: 24, screenshots: shots, franchises: [{ games: [{ id: 25, name: 'Two' }] }] }]);
+  });
+  const a = await request('games/24/screenshots');
+  now += 3000;
+  const b = await request('games/24/game-series');
+  now += 3000;
+  const bulk = await request('games/metadata', { ids: '24' });
+  assert.equal(a.data.results[0].id, 8);
+  assert.equal(b.data.results[0].id, 25);
+  assert.equal(bulk.status, 503);
+  assert.equal(sends, 2);
+  assert.deepEqual(budgets, [1910, 0, 1910, 0, 0]);
+});

@@ -1,7 +1,7 @@
-// Optional IGDB reads. No new fields, queries or response rules on legacy routes.
+// Field sets and cache shared by the standalone routes and opt-in game display.
 const igdb = require('./igdb');
 const { createCache } = require('./cache');
-const { mark } = require('./request');
+const { mark, signal } = require('./request');
 const { parseIds } = require('./params');
 const { sendJson, unavailable } = require('./cors');
 const { cover, image, screenshot } = require('./images');
@@ -147,11 +147,24 @@ function insights(keys) {
   };
 }
 
+function cacheKey(spec, id) {
+  return 'v2:' + spec.key + ':' + id;
+}
+
+function cached(spec, id, stale = false) {
+  const key = cacheKey(spec, id);
+  return stale ? cache.stale(key) : cache.get(key);
+}
+
+function remember(spec, item, fetchedAt) {
+  const freshMs = spec.ttl === 6 * HOUR ? 2 * HOUR : 12 * HOUR;
+  cache.set(cacheKey(spec, item.id), item, freshMs, spec.ttl, fetchedAt);
+}
+
 // A detail request and an overlapping batch can reuse individual cached rows.
 // Canonicalize cold queries but always return rows in first-requested order.
 async function read(spec, ids, batch) {
-  const key = id => 'v2:' + spec.key + ':' + id;
-  const found = new Map(ids.map(id => [id, cache.get(key(id))]));
+  const found = new Map(ids.map(id => [id, cached(spec, id)]));
   const missing = ids.filter(id => found.get(id) === null).sort((a, b) => a - b);
   if (missing.length) {
     const body = `fields ${spec.fields.join(',')}; where ${spec.id} = (${missing.join(',')}); limit ${missing.length};`;
@@ -160,10 +173,10 @@ async function read(spec, ids, batch) {
     const fetchedAt = Date.now();
     let rows;
     try {
-      rows = await igdb.post(spec.endpoint, body, batch ? 'background' : 'secondary');
+      rows = await igdb.post(spec.endpoint, body, batch ? 'background' : 'optional');
     } catch (error) {
       for (const id of missing) {
-        const stale = cache.stale(key(id));
+        const stale = cached(spec, id, true);
         if (!stale) throw error;
         found.set(id, stale);
       }
@@ -176,17 +189,17 @@ async function read(spec, ids, batch) {
       return spec.map(row);
     });
     // Validate the entire response before publishing even one row.
-    const freshMs = spec.ttl === 6 * HOUR ? 2 * HOUR : 12 * HOUR;
+    signal().throwIfAborted();
     for (const item of items) {
-      const id = item.id;
-      cache.set(key(id), item, freshMs, spec.ttl, fetchedAt);
-      found.set(id, item);
+      remember(spec, item, fetchedAt);
+      found.set(item.id, item);
     }
     for (const id of expected) {
       // A newer detail may have filled the same ID while this batch waited.
-      const current = cache.record(key(id));
+      const key = cacheKey(spec, id);
+      const current = cache.record(key);
       if (current && current.fetchedAt >= fetchedAt) found.set(id, current.value);
-      else cache.set(key(id), false, 120000, 120000, fetchedAt);
+      else cache.set(key, false, 120000, 120000, fetchedAt);
     }
   }
   return ids.map(id => found.get(id)).filter(Boolean);
@@ -232,4 +245,4 @@ async function handleInsights(req, res, segments) {
   }
 }
 
-module.exports = { handleInsights };
+module.exports = { handleInsights, groups, insights, similar, times, read, cached, remember };

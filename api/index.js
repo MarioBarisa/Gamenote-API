@@ -12,12 +12,13 @@
 //   /api/games/match                     migration helper
 
 const { observe, mark, key } = require('./lib/request');
-const { validParams, idPattern } = require('./lib/params');
+const { validParams, idPattern, validLegacyId, queryText } = require('./lib/params');
 const { handlePreflight, sendJson, fallback } = require('./lib/cors');
 const { authenticate } = require('./lib/auth');
 const igdb = require('./lib/igdb');
 const cache = require('./lib/cache');
 const { handleGame, handleScreenshots, handleMetadata } = require('./lib/details');
+const { createGameRead } = require('./lib/gameRead');
 const { handleInsights } = require('./lib/insights');
 const { cover } = require('./lib/images');
 const { toListItem, dateFromUnix } = require('./lib/map');
@@ -72,17 +73,22 @@ function buildWhere(q) {
   return parts.join(' & ');
 }
 
-function validateGames(rows) {
-  for (const row of rows) {
-    if (!Number.isSafeInteger(row?.id) || row.id < 1 || typeof row.name !== 'string' || !row.name.trim()) {
-      throw new Error('Invalid game');
-    }
-  }
+function usableGame(row) {
+  return Number.isSafeInteger(row?.id) && row.id > 0 && typeof row.name === 'string' && row.name.trim();
+}
+
+// A legacy page can still display valid games alongside a broken result.
+// Never store a partial result as a complete page or a definitive match.
+function usableGames(rows) {
+  const games = rows.filter(usableGame);
+  if (rows.length && !games.length) throw new Error('Invalid games');
+  if (games.length !== rows.length) mark({ cache: 'partial' });
+  return games;
 }
 
 async function handleGames(req, res) {
   const q = req.query || {};
-  const search = one(q.search) || '';
+  const search = queryText(q.search);
   const page = Math.max(1, parseInt(one(q.page), 10) || 1);
   const pageSize = Math.min(40, Math.max(1, parseInt(one(q.page_size), 10) || 20));
   const ordering = one(q.ordering);
@@ -101,16 +107,16 @@ async function handleGames(req, res) {
     if (where) body += ` where ${where};`;
     if (ordering) body += ` sort ${orderingClause(ordering)};`;
 
-    const rows = await igdb.post('games', body);
-    validateGames(rows);
+    const rows = await igdb.post('games', body, 'search');
+    const games = usableGames(rows);
     // IGDB's /count endpoint is gone, so report the page size as count.
     const payload = {
-      count: (rows || []).length,
+      count: games.length,
       next: null,
       previous: null,
-      results: (rows || []).map(toListItem),
+      results: games.map(toListItem),
     };
-    cache.set(cacheKey, payload, LIST_TTL, 3 * LIST_TTL);
+    if (games.length === rows.length) cache.set(cacheKey, payload, LIST_TTL, 3 * LIST_TTL);
     return sendJson(res, payload);
   } catch (err) {
     const stale = cache.stale(cacheKey);
@@ -124,6 +130,19 @@ async function handleGames(req, res) {
 
 const SERIES_TTL = 12 * 60 * 60 * 1000;
 const SERIES_FIELDS = 'id, name, cover.image_id, first_release_date';
+
+// Keep nested expansions small. The final per-game filters below are never
+// combined, since collections and franchises can share numeric IDs.
+const expandSeries = prefix => SERIES_FIELDS.split(', ').map(field => prefix + '.' + field).join(', ');
+const readSeries = createGameRead(
+  expandSeries('franchises.games') + ', ' + expandSeries('collections.games'), 'secondary', 4);
+const readRelations = createGameRead('franchises, collections', 'secondary', 10);
+
+function seriesSource(rows, id) {
+  const game = rows[0];
+  if (rows.length > 1 || (game?.id != null && game.id !== id)) throw new Error('Unexpected game');
+  return game;
+}
 
 function byReleasedDesc(a, b) {
   if (!a.released && !b.released) return 0;
@@ -141,31 +160,31 @@ async function handleSeries(req, res, id) {
   }
 
   try {
-    // Flat multi-level expansion (NO `(...)`) - parenthesized nested field lists
-    // are rejected by IGDB with a 400.
-    const flat = (prefix) => SERIES_FIELDS.split(', ').map((s) => `${prefix}.${s}`).join(', ');
-    const body = `fields ${flat('franchises.games')}, ${flat('collections.games')}; where id = ${id}; limit 1;`;
-    const rows = await igdb.post('games', body, 'secondary');
-    const game = rows && rows[0];
-
-    let rels = [];
-    if (game) {
-      const seen = new Map();
-      for (const group of [...(game.franchises || []), ...(game.collections || [])]) {
-        for (const g of group.games || []) {
-          if (!seen.has(g.id)) seen.set(g.id, g);
-        }
+    const rows = await readSeries(id);
+    const game = seriesSource(rows, id);
+    const seen = new Map();
+    let partial = false;
+    for (const group of [...(game?.franchises || []), ...(game?.collections || [])]) {
+      if (!Array.isArray(group?.games)) {
+        partial = true;
+        continue;
       }
-      rels = Array.from(seen.values());
+      for (const item of group.games) {
+        // A later relation may contain the complete record for this ID.
+        if (!usableGame(item)) partial = true;
+        else if (!seen.has(item.id)) seen.set(item.id, item);
+      }
     }
+    let rels = Array.from(seen.values());
 
     // Fallback: resolve franchise/collection ids in two steps.
     if (rels.length === 0) {
-      const g = await igdb.post('games', `fields franchises, collections; where id = ${id}; limit 1;`, 'secondary');
+      const source = await readRelations(id);
+      const relations = seriesSource(source, id);
       // Collections and franchises have independent ID spaces.
       const filters = [];
       for (const relation of ['franchises', 'collections']) {
-        const ids = g[0]?.[relation] || [];
+        const ids = relations?.[relation] || [];
         if (!ids.every(id => Number.isSafeInteger(id) && id > 0)) throw new Error('Invalid relation');
         if (ids.length) filters.push(`${relation} = (${ids.join(',')})`);
       }
@@ -175,10 +194,10 @@ async function handleSeries(req, res, id) {
       }
     }
 
-    validateGames(rels);
+    const games = usableGames(rels);
     const payload = {
-      count: rels.length,
-      results: rels
+      count: games.length,
+      results: games
         .map((g) => ({
           id: g.id,
           name: g.name,
@@ -187,7 +206,8 @@ async function handleSeries(req, res, id) {
         }))
         .sort(byReleasedDesc),
     };
-    cache.set(cacheKey, payload, SERIES_TTL, SERIES_TTL * 2);
+    if (partial) mark({ cache: 'partial' });
+    else if (games.length === rels.length) cache.set(cacheKey, payload, SERIES_TTL, SERIES_TTL * 2);
     return sendJson(res, payload);
   } catch (err) {
     const stale = cache.stale(cacheKey);
@@ -207,8 +227,8 @@ function normalize(s) {
 
 async function handleMatch(req, res) {
   const q = req.query || {};
-  const title = one(q.title);
-  const year = one(q.year);
+  const title = queryText(q.title);
+  const year = /^\d{4}$/.test(q.year) ? Number(q.year) : undefined;
   if (!title) return sendJson(res, { detail: 'title query param required' }, 400);
 
   const cacheKey = key('match-v2', title, year);
@@ -218,17 +238,19 @@ async function handleMatch(req, res) {
     return sendJson(res, cached);
   }
   try {
-    const rows = await igdb.post('games', `search ${JSON.stringify(title)}; fields ${MATCH_FIELDS}; limit 20;`, 'background');
-    validateGames(rows);
+    // Visible Web posters use untagged match calls. Dropping one triggers
+    // an immediate full search. Explicit imports are still downgraded.
+    const rows = await igdb.post('games', `search ${JSON.stringify(title)}; fields ${MATCH_FIELDS}; limit 20;`, 'secondary');
+    const games = usableGames(rows);
     const target = normalize(title);
-    const scored = (rows || []).map((g) => {
+    const scored = games.map((g) => {
       let score = 0;
       const name = normalize(g.name);
       if (name === target) score += 3;
       else if (name.includes(target) || target.includes(name)) score += 1;
 
       const released = g.first_release_date ? new Date(g.first_release_date * 1000).getUTCFullYear() : null;
-      if (year && released === Number(year)) score += 1;
+      if (year && released === year) score += 1;
 
       score -= Math.abs(name.length - target.length) * 0.05;
       if (/\b(dlc|expansion|edition|bundle|collection|remaster|game of the year|season pass)\b/i.test(name)) score -= 0.4;
@@ -246,10 +268,10 @@ async function handleMatch(req, res) {
     const result = {
       id: best.g.id,
       name: best.g.name,
-      released: best.g.first_release_date ? new Date(best.g.first_release_date * 1000).toISOString().slice(0, 10) : null,
+      released: dateFromUnix(best.g.first_release_date),
       score: Number(best.score.toFixed(2)),
     };
-    cache.set(cacheKey, result, 3600000, 6 * 3600000);
+    if (games.length === rows.length) cache.set(cacheKey, result, 3600000, 6 * 3600000);
     return sendJson(res, result);
   } catch (err) {
     const stale = cache.stale(cacheKey);
@@ -296,8 +318,11 @@ async function route(req, res) {
   }
   if (c && !sections.includes(c)) return missing();
   mark({ route: '/games/:id' + (c ? '/' + c : '') });
-  if (!idPattern.test(b) || !validParams(req, groups[c] || [])) return invalid();
-  if (!c || c === 'overview') return handleGame(res, Number(b), Boolean(c));
+  const details = !c || c === 'overview';
+  const legacy = (!c && req.query?.include === undefined) || c === 'screenshots' || c === 'game-series';
+  const validId = legacy ? validLegacyId(b) : idPattern.test(b);
+  if (!validId || !validParams(req, details ? ['include'] : groups[c] || [])) return invalid();
+  if (details) return handleGame(res, Number(b), Boolean(c), req.query?.include);
   if (c === 'screenshots') return handleScreenshots(res, Number(b));
   if (c === 'game-series') return handleSeries(req, res, Number(b));
   return handleInsights(req, res, segments);
