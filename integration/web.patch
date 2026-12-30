@@ -1,0 +1,201 @@
+diff --git a/netlify/functions/app-api.js b/netlify/functions/app-api.js
+index 19601bb..61c622a 100644
+--- a/netlify/functions/app-api.js
++++ b/netlify/functions/app-api.js
+@@ -10,2 +10,3 @@ exports.handler = async event => {
+   const result = await appApi(payload, event.headers?.authorization, { ip: event.headers?.['x-nf-client-connection-ip'] || 'unknown' });
++  if (result.retryAfter) headers['Retry-After'] = String(result.retryAfter);
+   return { statusCode: result.status, headers, body: JSON.stringify(result.data) };
+diff --git a/netlify/functions/lib/_appApi.js b/netlify/functions/lib/_appApi.js
+index f6cc6f6..0241e8d 100644
+--- a/netlify/functions/lib/_appApi.js
++++ b/netlify/functions/lib/_appApi.js
+@@ -57,6 +57,19 @@ async function appApi(payload, authorization, options = {}) {
+     } else return { status: 400, data: { error: 'Nepoznata radnja.' } };
+-    const cacheKey = JSON.stringify(payload);
++    const cacheKey = JSON.stringify({ ...payload, work: undefined });
+     const saved = cache.get(cacheKey);
+     if (saved?.until > Date.now()) return { status: 200, data: saved.data };
+-    const response = await request(url, { signal: AbortSignal.timeout(12000), redirect: 'error' });
++    const isImport = payload.action === 'games' && payload.work === 'import';
++    const response = await request(url, {
++      signal: AbortSignal.timeout(12000), redirect: 'error',
++      headers: isImport ? { 'X-Gamenote-Work': 'import' } : {},
++    });
++    // The catalog preserves legacy HTTP statuses during outages. Never cache
++    // these temporary answers or treat a failed lookup as a confirmed absence.
++    if (payload.action === 'games' && (response.headers.get('X-Gamenote-Fallback') === '1' ||
++        [429,503,504].includes(response.status))) {
++      const retry = Number(response.headers.get('Retry-After'));
++      const retryAfter = Number.isSafeInteger(retry) && retry > 0 && retry <= 86400 ? retry : 1;
++      return { status: response.status === 429 ? 429 : 503, retryAfter,
++        data: { error: 'Usluga trenutačno nije dostupna. Pokušaj ponovno.' } };
++    }
+     if (!response.ok) return { status: response.status === 429 ? 429 : 502, data: { error: 'Dohvat nije uspio. Pokušaj ponovno.' } };
+diff --git a/src/services/appApi.js b/src/services/appApi.js
+index edd5ed3..de27fe1 100644
+--- a/src/services/appApi.js
++++ b/src/services/appApi.js
+@@ -9,3 +9,8 @@ export async function requestAppApi(payload, options = {}) {
+   const data = await response.json().catch(() => { throw new Error(t('appApi.theServiceIsUnavailableTry')); });
+-  if (!response.ok) throw new Error(translateServiceError(data.error) || t('appApi.couldntFetchTheDataTry'));
++  if (!response.ok) {
++    const error = new Error(translateServiceError(data.error) || t('appApi.couldntFetchTheDataTry'));
++    const retryAfter = Number(response.headers.get('Retry-After'));
++    if (Number.isSafeInteger(retryAfter) && retryAfter > 0 && retryAfter <= 86400) error.retryAfter = retryAfter;
++    throw error;
++  }
+   return data;
+diff --git a/src/services/gamesApi.js b/src/services/gamesApi.js
+index 459e798..a4d8cb5 100644
+--- a/src/services/gamesApi.js
++++ b/src/services/gamesApi.js
+@@ -21,3 +21,4 @@ export const useGamesApi = () => {
+       for (const [key, value] of Object.entries(params)) strings[key] = String(value);
+-      return await requestAppApi({ action: 'games', path, params: strings }, options);
++      const work = options.work === 'import' ? 'import' : undefined;
++      return await requestAppApi({ action: 'games', path, params: strings, work }, options);
+     } catch (failure) {
+diff --git a/src/services/importerMetadata.js b/src/services/importerMetadata.js
+index aae586e..f9d42d5 100644
+--- a/src/services/importerMetadata.js
++++ b/src/services/importerMetadata.js
+@@ -2,2 +2,4 @@ import { normalizeTitle, baseGameTitle, relatedGameTitles } from './importerMatc
+
++const importOptions = { work: 'import' };
++
+ export async function findImporterCatalogGame(api, title) {
+@@ -6,3 +8,3 @@ export async function findImporterCatalogGame(api, title) {
+   if (!match?.id || !relatedGameTitles(match.name, title)) {
+-    const search = await api.searchGames(title);
++    const search = await api.searchGames(title, 1, importOptions);
+     let matches = (search.results || []).filter(game => normalizeTitle(game.name) === normalized);
+@@ -10,3 +12,3 @@ export async function findImporterCatalogGame(api, title) {
+     if (!matches.length && baseGameTitle(title) !== normalized) {
+-      const baseSearch = await api.searchGames(baseGameTitle(title));
++      const baseSearch = await api.searchGames(baseGameTitle(title), 1, importOptions);
+       matches = (baseSearch.results || []).filter(game => relatedGameTitles(game.name, title));
+@@ -16,3 +18,3 @@ export async function findImporterCatalogGame(api, title) {
+   }
+-  const details = await api.getGameDetails(match.id);
++  const details = await api.getGameDetails(match.id, importOptions);
+   if (!details?.id || !relatedGameTitles(details.name, title)) return null;
+@@ -25,4 +27,4 @@ export async function loadImporterMetadata(api, title) {
+   const [screenshots, series] = await Promise.all([
+-    api.getGameScreenshots(details.id).catch(() => []),
+-    api.getGameSeries(details.id).catch(() => ({ results: [] })),
++    api.getGameScreenshots(details.id, importOptions).catch(() => []),
++    api.getGameSeries(details.id, importOptions).catch(() => ({ results: [] })),
+   ]);
+diff --git a/src/views/AddGame.vue b/src/views/AddGame.vue
+index 6349cb3..81ce88f 100644
+--- a/src/views/AddGame.vue
++++ b/src/views/AddGame.vue
+@@ -32,5 +32,5 @@
+             </div>
+-            <button @click="searchGames" class="btn btn-primary btn-md sm:btn-lg whitespace-nowrap w-full sm:w-auto" :disabled="searchLoading">
++            <button @click="searchGames" class="btn btn-primary btn-md sm:btn-lg whitespace-nowrap w-full sm:w-auto" :disabled="searchLoading || retryBlocked">
+               <span v-if="searchLoading" class="loading loading-spinner"></span>
+-              <span v-else>{{ $t('addGame.search') }}</span>
++              <span v-else>{{ $t(failedQuery && failedQuery === searchQuery.trim() ? 'common.tryAgain' : 'addGame.search') }}</span>
+             </button>
+@@ -42,3 +42,5 @@
+         <div v-if="searchResults.length > 0" class="search-results mb-6 sm:mb-8">
+-          <h3 class="text-lg sm:text-xl font-bold mb-3 sm:mb-4">{{ $t('addGame.searchResults') }}</h3>
++          <h3 class="text-lg sm:text-xl font-bold mb-3 sm:mb-4">{{ $t('addGame.searchResults') }}
++            <span v-if="failedQuery && completedQuery && failedQuery !== completedQuery"> · {{ completedQuery }}</span>
++          </h3>
+           <div :class="`grid ${cardConfig.container} ${cardConfig.gap}`">
+@@ -472,4 +474,12 @@ export default {
+     const completedQuery = ref('');
++    const failedQuery = ref('');
++    const retryBlocked = ref(false);
++    let retryTimer;
+     const owned = computed(() => entriesByApiId.value.get(String(apiGameDetails.value?.id)) || []);
+     const clearSearch = () => {
++      searchController?.abort();
++      searchVersion++;
++      searchLoading.value = false;
++      operationError.value = '';
++      failedQuery.value = '';
+       completedQuery.value = '';
+@@ -507,2 +517,3 @@ export default {
+     const searchGames = async () => {
++      if (retryBlocked.value) return;
+       if (!searchQuery.value.trim()) return;
+@@ -520,2 +531,3 @@ export default {
+         completedQuery.value = query;
++        failedQuery.value = '';
+         searchResults.value = data.results || [];
+@@ -523,3 +535,3 @@ export default {
+         hasMoreResults.value = computeHasMore(data, searchResults.value.length);
+-        sessionStorage.setItem('addGameSearchQuery', searchQuery.value);
++        sessionStorage.setItem('addGameSearchQuery', query);
+         sessionStorage.setItem('addGameSearchResults', JSON.stringify(searchResults.value));
+@@ -527,3 +539,10 @@ export default {
+       } catch (error) {
+-        if (version === searchVersion && error.name !== 'AbortError') operationError.value = error.message || t('addGame.searchFailed');
++        if (version !== searchVersion || error.name === 'AbortError') return;
++        failedQuery.value = query;
++        operationError.value = error.message || t('addGame.searchFailed');
++        if (error.retryAfter) {
++          retryBlocked.value = true;
++          clearTimeout(retryTimer);
++          retryTimer = setTimeout(() => { retryBlocked.value = false; }, error.retryAfter * 1000);
++        }
+       } finally {
+@@ -534,2 +553,3 @@ export default {
+     const loadMoreResults = async () => {
++      if (failedQuery.value || completedQuery.value !== searchQuery.value.trim()) return;
+       if (searchLoadingMore.value || searchLoading.value || !hasMoreResults.value) return;
+@@ -786,2 +806,3 @@ export default {
+         searchQuery.value = savedQuery;
++        completedQuery.value = savedQuery.trim();
+       }
+@@ -804,2 +825,3 @@ export default {
+     onUnmounted(() => {
++      clearTimeout(retryTimer);
+       disposed = true;
+@@ -816,3 +838,3 @@ export default {
+       statusPlaceholder, GAME_STATUS, GAME_STATUS_SELECT_CLASS,
+-      completedQuery, owned,
++      completedQuery, failedQuery, retryBlocked, owned,
+       activeProgressMode,
+diff --git a/tests/app/catalog-fallback.test.cjs b/tests/app/catalog-fallback.test.cjs
+new file mode 100644
+index 0000000..3fe9fa1
+--- /dev/null
++++ b/tests/app/catalog-fallback.test.cjs
+@@ -0,0 +1,32 @@
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const { handler } = require('../../netlify/functions/app-api.js');
++
++test('legacy fallback is temporary, explicit empty results stay cached, imports lower priority', async t => {
++  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
++  process.env.GAMES_API_KEY = 'fixture';
++  const empty = { count: 0, results: [] };
++  const full = { count: 1, results: [{ id: 1, name: 'Title' }] };
++  const signals = [];
++  t.mock.method(global, 'fetch', async (url, init) => {
++    signals.push(init.headers?.['X-Gamenote-Work']);
++    if (url.searchParams.get('search') === 'Empty') return Response.json(empty);
++    if (signals.length === 1) {
++      return Response.json(empty, { headers: {
++        'X-Gamenote-Fallback': '1', 'Retry-After': '1', 'Cache-Control': 'private, no-store',
++      } });
++    }
++    return Response.json(full);
++  });
++  const call = (search, work) => handler({ httpMethod: 'POST',
++    body: JSON.stringify({ action: 'games', path: '/games', params: { search }, work }) });
++  const fallback = await call('Title', 'import');
++  assert.equal(fallback.statusCode, 503);
++  assert.equal(fallback.headers['Retry-After'], '1');
++  t.mock.timers.tick(1100);
++  assert.deepEqual(JSON.parse((await call('Title', 'priority')).body), full);
++  assert.deepEqual(JSON.parse((await call('Title')).body), full);
++  assert.deepEqual(JSON.parse((await call('Empty')).body), empty);
++  assert.deepEqual(JSON.parse((await call('Empty')).body), empty);
++  assert.deepEqual(signals, ['import', undefined, undefined]);
++});

@@ -1,99 +1,158 @@
-// Local smoke test: exercises every endpoint against the REAL IGDB API.
-// Usage:
-//   export IGDB_CLIENT_ID=...
-//   export IGDB_CLIENT_SECRET=...
-//   export API_SECRET=...            (match whatever /api will enforce)
-//   node scripts/smoke.js [searchTitle] [gameIdForDetail]
-//
-// Since the functions need a real HTTP entry point, this script inlines the
-// handlers' logic through a tiny fake (req, res) shim so we can verify the
-// exact JSON shapes without deploying.
+// Manual and local only. Read OPERATIONS.md before deciding whether the
+// application has enough spare quota to run even this one-shot check.
+const assert = require('node:assert/strict');
+const { existsSync, readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { parseEnv } = require('node:util');
+const { allowLive, createGuard, claimOnce } = require('./smoke-guard');
 
-const fs = require('fs');
-const path = require('path');
+function credentials() {
+  const path = join(__dirname, '..', '.env');
+  const file = existsSync(path) ? parseEnv(readFileSync(path, 'utf8')) : {};
+  for (const name of ['IGDB_CLIENT_ID', 'IGDB_CLIENT_SECRET', 'API_SECRET']) {
+    if (!process.env[name] && file[name]) process.env[name] = file[name];
+  }
+  return Boolean(process.env.IGDB_CLIENT_ID && process.env.IGDB_CLIENT_SECRET);
+}
 
-// Tiny .env loader (no deps): reads KEY=value lines from <project root>/.env
-// into process.env, but only for keys that aren't already set in the shell.
-function loadDotEnv() {
-  const envPath = path.join(__dirname, '..', '.env');
-  if (!fs.existsSync(envPath)) return;
-  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
-  for (const line of lines) {
-    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/i);
-    if (!m) continue;
-    const key = m[1];
-    if (process.env[key] !== undefined) continue;
-    process.env[key] = m[2].replace(/^["']|["']$/g, '');
+function page(data) {
+  assert.ok(Array.isArray(data.results));
+  assert.equal(data.count, data.results.length);
+  for (const row of data.results) assert.ok(Number.isSafeInteger(row.id) && row.id > 0);
+}
+
+function cards(data) {
+  page(data);
+  assert.ok(data.results.every(row => typeof row.name === 'string' && row.name.length > 0));
+}
+
+function gallery(data) {
+  page(data);
+  for (const row of data.results) {
+    assert.match(row.image, /^https:\/\/images\.igdb\.com\/igdb\/image\/upload\/t_1080p\/[\w-]+\.jpg$/);
   }
 }
-loadDotEnv();
 
-const { post } = require('../api/lib/igdb');
-const cache = require('../api/lib/cache');
-
-// Single router: all routes go through api/index.js; we simulate the real HTTP
-// path via req.url (same path-parsing the deployed function uses).
-const router = require('../api/index.js');
-
-function invoke(segs, query = {}, opts = {}) {
-  return new Promise((resolve) => {
-    let body = null;
-    const res = {
-      setHeader() {},
-      statusCode: 200,
-      end(json) { body = json == null ? null : JSON.parse(json); },
-    };
-    const merged = { ...query };
-    if (!opts.noKey) merged.key = process.env.API_SECRET;
-    const req = { method: 'GET', headers: {}, url: `/api/${segs.join('/')}`, query: merged };
-    router(req, res).then(() => resolve({ status: res.statusCode, body })).catch((e) => resolve({ status: 500, body: null, error: e.message }));
-  });
+function details(data, id) {
+  assert.equal(data.id, id);
+  assert.ok(typeof data.name === 'string' && Array.isArray(data.platforms));
+  assert.ok(typeof data.description_raw === 'string');
+  assert.equal(data.game, undefined);
 }
 
-const log = (label, obj) => {
-  console.log(`\n=== ${label} ===`);
-  console.log(obj && obj.error ? `ERROR ${obj.status}: ${obj.error}` : JSON.stringify(obj));
-};
+async function checkRoutes(guard, invoke, log) {
+  const title = 'The Witcher 3: Wild Hunt';
+  let id;
+  async function check(path, params, validate, expected = 200) {
+    const before = { ...guard.counts };
+    const route = '/api/' + path;
+    let status;
+    let valid = false;
+    try {
+      await guard.beginRoute();
+      const reply = await invoke(path.replace(':id', String(id)), params);
+      status = reply.status;
+      if (guard.failure() || reply.headers['X-Gamenote-Fallback']) guard.stop('fallback');
+      assert.equal(status, expected);
+      if (path === 'health') assert.deepEqual(guard.counts, before);
+      if (path === 'games') assert.ok(guard.counts.igdb > before.igdb);
+      validate(reply.data);
+      valid = true;
+      return reply.data;
+    } catch {
+      guard.stop('unexpected route response');
+    } finally {
+      const igdb = guard.counts.igdb - before.igdb;
+      const oauth = guard.counts.oauth - before.oauth;
+      log({ route, status, valid, igdb, oauth, source: igdb || oauth ? 'transport' : 'local' });
+    }
+  }
+
+  await check('health', {}, data => assert.equal(data.status, 'ok'));
+  const list = await check('games', { search: title, page_size: 2 }, data => {
+    cards(data);
+    assert.ok(data.count > 0 && data.count <= 2 && data.results[0].name === title);
+    assert.ok(data.next === null && data.previous === null);
+  });
+  id = list.results[0].id;
+  const ids = String(id);
+  await check('games/match', { title }, data => {
+    assert.equal(data.id, id);
+    assert.equal(data.name, title);
+    assert.ok(Number.isFinite(data.score));
+  });
+  const overview = await check('games/:id/overview', {}, data => {
+    details(data.game, id);
+    gallery(data.screenshots);
+  });
+  await check('games/:id', {}, data => assert.deepEqual(data, overview.game));
+  await check('games/:id/screenshots', {}, gallery);
+  await check('games/metadata', { ids }, data => {
+    page(data);
+    assert.deepEqual(data.missing, []);
+    assert.deepEqual(data.results.map(item => item.id), [id]);
+    details(data.results[0].game, id);
+    gallery(data.results[0].screenshots);
+  });
+  await check('games/:id/similar', {}, data => {
+    cards(data);
+    const unique = new Set(data.results.map(game => game.id));
+    assert.ok(!unique.has(id) && unique.size === data.count && data.count <= 12);
+  });
+  const include = 'profile,languages,media,stores,editions';
+  await check('games/:id/insights', { include }, data => {
+    assert.equal(data.id, id);
+    assert.ok(Array.isArray(data.profile.engines) && Array.isArray(data.languages));
+    assert.ok(Array.isArray(data.media.videos) && Array.isArray(data.editions.dlcs));
+    assert.ok(data.profile.type === null || typeof data.profile.type === 'string');
+    for (const store of data.stores) assert.equal(new URL(store.url).protocol, 'https:');
+  });
+  await check('games/batch', { ids, include: 'multiplayer,releases' }, data => {
+    page(data);
+    assert.deepEqual(data.missing, []);
+    assert.deepEqual(data.results.map(item => item.id), [id]);
+    const row = data.results[0];
+    assert.deepEqual(Object.keys(row).sort(), ['id','multiplayer','releases']);
+    assert.ok(Array.isArray(row.multiplayer) && Array.isArray(row.releases));
+  });
+  const times = await check('games/durations', { ids }, data => {
+    page(data);
+    assert.deepEqual([...data.results.map(item => item.id), ...data.missing], [id]);
+    for (const row of data.results) {
+      for (const key of ['main_seconds','main_extra_seconds','completionist_seconds','submissions']) {
+        assert.ok(row[key] === null || (Number.isSafeInteger(row[key]) && row[key] >= 0));
+      }
+    }
+  });
+  await check('games/:id/time-to-beat', {}, data => {
+    if (times.count) assert.deepEqual(data, times.results[0]);
+    else assert.equal(data.detail, 'No data available');
+  }, times.count ? 200 : 404);
+  // A second or third request for fallback relations may not fit the deadline.
+  await check('games/:id/game-series', {}, cards);
+}
 
 async function main() {
-  const searchTitle = process.argv[2] || 'The Witcher 3';
-  if (!process.env.IGDB_CLIENT_ID || !process.env.IGDB_CLIENT_SECRET) {
-    console.log('Set IGDB_CLIENT_ID and IGDB_CLIENT_SECRET first (see .env.example).');
-    process.exit(1);
+  if (!allowLive(process.argv.slice(2), process.env)) {
+    console.error('Live check disabled. See OPERATIONS.md for prerequisites.');
+    process.exitCode = 1;
+    return;
   }
-  if (!process.env.API_SECRET) console.log('API_SECRET not set - auth check uses empty secret (keep consistent).');
-
-  // 1) health
-  log('GET /api/health', (await invoke(['health'])).body);
-
-  // 2) search list
-  const list = await invoke(['games'], { search: searchTitle, page: 1, page_size: 5 });
-  log('GET /api/games (search)', list.body);
-  const firstGame = list.body.results && list.body.results[0];
-  const gameId = firstGame && firstGame.id;
-  console.log(`\nPicked id=${gameId} for detail/screenshots/series checks`);
-
-  // 3) popular/filters (no search, ordering)
-  log('GET /api/games (ordering=-metacritic, page_size=3)', (await invoke(['games'], { ordering: '-metacritic', page_size: 3 })).body);
-
-  // 4) detail
-  if (gameId) log('GET /api/games/:id', (await invoke(['games', String(gameId)])).body);
-
-  // 5) screenshots
-  if (gameId) log('GET /api/games/:id/screenshots', (await invoke(['games', String(gameId), 'screenshots'])).body);
-
-  // 6) series
-  if (gameId) log('GET /api/games/:id/game-series', (await invoke(['games', String(gameId), 'game-series'])).body);
-
-  // 7) match
-  log('GET /api/games/match', (await invoke(['games', 'match'], { title: searchTitle, year: '2015' })).body);
-
-  // 8) auth rejection
-  const noKey = await invoke(['games'], { search: searchTitle }, { noKey: true });
-  log('GET /api/games WITHOUT key (expect 401)', noKey);
-
-  // 9) unknown route (expect 404)
-  log('GET /api/bogus (expect 404)', await invoke(['bogus']));
+  const guard = createGuard(global.fetch);
+  global.fetch = guard.fetch;
+  try {
+    Object.assign(process.env, { CATALOG_METRICS: '0', CATALOG_L2: '0', IGDB_COORDINATION: 'local' });
+    if (require('../api/lib/fixture').simulate() || !credentials()) guard.stop('local setup');
+    claimOnce();
+    await checkRoutes(guard, require('../test/request'), console.log);
+  } catch {
+    // Upstream errors and assertion messages can contain private payloads.
+    console.error('Live check stopped. Do not retry.', guard.failure() || { reason: 'setup or prior run' });
+    process.exitCode = 1;
+  } finally {
+    console.log(guard.counts);
+  }
 }
 
-main().catch((e) => { console.error(e); process.exit(1); });
+if (require.main === module) main();
+module.exports = { checkRoutes };

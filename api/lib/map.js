@@ -1,7 +1,15 @@
 // Maps IGDB game objects into the exact RAWG-shaped JSON the two Gamenote
 // clients already expect. Every field has a safe null/[] fallback.
 
-const { cover, screenshot } = require('./images');
+const { cover, screenshot, validImageId } = require('./images');
+
+function entries(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function named(item) {
+  return typeof item?.name === 'string' && item.name.trim();
+}
 
 // unix seconds -> "YYYY-MM-DD" (or null if absent/invalid).
 function dateFromUnix(unix) {
@@ -19,7 +27,7 @@ function metacriticOf(game) {
 }
 
 function genresOf(game) {
-  return (game.genres || []).map((g) => ({ id: g.id, name: g.name }));
+  return entries(game.genres).filter(named).map(g => ({ id: g.id, name: g.name }));
 }
 
 // ESRB rating (age_ratings with organization ESRB = 1). IGDB v4 uses
@@ -35,21 +43,15 @@ const ESRB_SLUGS = {
 };
 
 function esrbOf(game) {
-  const rating = (game.age_ratings || []).find((ar) => ar.organization === 1);
+  const rating = entries(game.age_ratings).find(ar => ar?.organization === 1);
   if (!rating) return null;
   const [slug, name] = ESRB_SLUGS[rating.rating_category] || ['unknown', 'Unknown'];
   return { id: rating.id, slug, name };
 }
 
-function publishersOf(game) {
-  return (game.involved_companies || [])
-    .filter((ic) => ic.publisher === true)
-    .map((ic) => ({ id: ic.company.id, name: ic.company.name }));
-}
-
-function developersOf(game) {
-  return (game.involved_companies || [])
-    .filter((ic) => ic.developer === true)
+function companiesOf(game, role) {
+  return entries(game.involved_companies)
+    .filter(ic => ic?.[role] === true && named(ic.company))
     .map((ic) => ({ id: ic.company.id, name: ic.company.name }));
 }
 
@@ -74,7 +76,7 @@ const CANONICAL_PLATFORMS = new Set([
 ]);
 
 function platformsOf(game) {
-  return (game.platforms || []).map((p) => {
+  return entries(game.platforms).filter(named).map((p) => {
     const name = PLATFORM_NAMES[p.name] || p.name;
     return { platform: { id: p.id, name: CANONICAL_PLATFORMS.has(name) ? name : 'Other' } };
   });
@@ -82,7 +84,7 @@ function platformsOf(game) {
 
 // Official website (category 1) preferred, else first link.
 function websiteOf(game) {
-  const w = game.websites || [];
+  const w = entries(game.websites).filter(x => typeof x?.url === 'string' && x.url);
   const official = w.find((x) => x.category === 1);
   return (official || w[0] || {}).url || '';
 }
@@ -96,7 +98,7 @@ function toListItem(game) {
     released: dateFromUnix(game.first_release_date),
     metacritic: metacriticOf(game),
     genres: genresOf(game),
-    short_screenshots: (game.screenshots || []).slice(0, 10).map((s) => ({
+    short_screenshots: entries(game.screenshots).filter(s => validImageId(s?.image_id)).slice(0, 10).map((s) => ({
       id: s.id,
       image: screenshot(s.image_id),
     })),
@@ -105,17 +107,14 @@ function toListItem(game) {
 
 // Full GameDetails object.
 function toDetails(game) {
-  const summary = (game.summary || '').trim();
+  const summary = typeof game.summary === 'string' ? game.summary.trim() : '';
+  const artwork = entries(game.artworks).find(a => validImageId(a?.image_id));
+  const background = artwork || entries(game.screenshots).find(s => validImageId(s?.image_id));
   return {
     id: game.id,
     name: game.name,
     background_image: cover(game.cover && game.cover.image_id),
-    background_image_additional:
-      ((game.artworks && game.artworks[0]) || (game.screenshots && game.screenshots[0]) || {}).image_id
-        ? screenshot(
-            ((game.artworks && game.artworks[0]) || (game.screenshots && game.screenshots[0])).image_id
-          )
-        : null,
+    background_image_additional: screenshot(background?.image_id),
     released: dateFromUnix(game.first_release_date),
     metacritic: metacriticOf(game),
     description_raw: summary,
@@ -123,8 +122,8 @@ function toDetails(game) {
     website: websiteOf(game),
     esrb_rating: esrbOf(game),
     genres: genresOf(game),
-    publishers: publishersOf(game),
-    developers: developersOf(game),
+    publishers: companiesOf(game, 'publisher'),
+    developers: companiesOf(game, 'developer'),
     platforms: platformsOf(game),
     achievements_count: 0,
     parent_achievements: [],
