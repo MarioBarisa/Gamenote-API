@@ -1,7 +1,41 @@
-# Gamenote catalog guide
+# Gamenote API V2
 
-The web and mobile clients can keep calling all six existing routes. New data
-is opt-in. No database changes, data backfill or new credentials are required.
+**30 December 2026** · [Release](https://github.com/MarioBarisa/Gamenote-API/pull/2) · [Previous production version](https://github.com/MarioBarisa/Gamenote-API/tree/a0a88e0c86b4cd0721a79d300264f3b458aaf9a2)
+
+V2 keeps all six original routes and adds seven. Use **GET** under
+`https://api.gamenote.eu/api` with `Authorization: Bearer <API_SECRET>`.
+There is no `/v2` prefix. Replace `:id` with a numeric IGDB game ID.
+
+## Endpoint quick reference
+
+| GET path | JSON response | Version |
+|---|---|---|
+| `/health` | `{"status":"ok"}` checks the API process only. | Existing |
+| `/games?search=Portal&page=1&page_size=20` | `{count,next,previous,results}` with title, cover, date, rating, genres and preview images. Count is the page size returned. | Existing |
+| `/games/match?title=Portal&year=2007` | Best match as `{id,name,released,score}`. The year is optional. No match gives a null ID and score 0. | Existing |
+| `/games/:id` | Game details including description, artwork, platforms, genres, companies and ratings. Add `?include=display` for extras. | Extended |
+| `/games/:id/screenshots` | `{count,results}` with gallery images. | Existing |
+| `/games/:id/game-series` | `{count,results}` with franchise and collection cards, newest first. | Existing |
+| `/games/:id/overview` | `{game,screenshots}` in one response. Supports `?include=display`. | **New** |
+| `/games/:id/time-to-beat` | `{id,main_seconds,main_extra_seconds,completionist_seconds,submissions}`. No record returns 404. | **New** |
+| `/games/:id/similar` | `{count,results}` with up to 12 related games in IGDB order. | **New** |
+| `/games/:id/insights?include=profile,media` | Game ID and [selected groups](#selected-metadata). Defaults to profile. Also supports multiplayer, releases, languages, editions and stores. | **New** |
+| `/games/metadata?ids=1942,1020` | One `{id,game,screenshots}` per available game. | **New** |
+| `/games/durations?ids=1942,1020` | Completion estimates and sample size per available game. | **New** |
+| `/games/batch?ids=1942,1020&include=multiplayer,releases` | Game IDs and requested groups. Choose profile, multiplayer or releases, alone or together. | **New** |
+
+All three `ids` routes accept 1–25 IDs and return `{count,results,missing}`.
+Results preserve first occurrence order. Join by ID because missing records are listed separately.
+
+**For a game screen**, start with [`/games/1942/overview?include=display`](#display-a-catalog-game-in-one-client-request).
+One client request returns the game, gallery, profile, similar titles and IGDB completion estimates.
+Keep `display` separate from saved game fields and personal hours. The current Web proxy needs to allow the new path and parameter.
+
+**During imports**, V2 shares overlapping reads and prioritizes interactive requests over optional work.
+Clients can mark bulk requests with `X-Gamenote-Work: import`. Existing calls need no changes.
+
+<details>
+<summary>Full reference, JSON examples, limits and failure handling</summary>
 
 ## Calling the API
 
@@ -397,3 +431,5 @@ The Web proposal converts a legacy fallback to a temporary error at the
 Netlify boundary and forwards the retry delay. Direct API callers retain
 the documented status and JSON.
 See [operations](OPERATIONS.md) for configuration, verification and rollout.
+
+</details>
