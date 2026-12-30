@@ -1,12 +1,14 @@
 const { performance } = require('node:perf_hooks');
 const { signal, failure, add, mark } = require('./request');
 
-// Keep the backlog small. A free slot is chosen at dispatch time, so a new
-// search can pass a waiting import without cancelling work already in flight.
+// Old clients treat a dropped search/section as real, empty data. Give them
+// bounded room to wait within the 9 s request deadline. Bulk callers can
+// retry after 503. They retain a shorter queue and their own start spacing.
 const lanes = {
-  interactive: { tasks: [], maxWaiting: 6, waitMs: 2000 },
-  secondary: { tasks: [], maxWaiting: 3, waitMs: 2000 },
-  background: { tasks: [], maxWaiting: 2, waitMs: 2000 },
+  search:      { tasks: [], maxWaiting: 22, waitMs: 8000 },
+  interactive: { tasks: [], maxWaiting: 18, waitMs: 6000 },
+  secondary:   { tasks: [], maxWaiting: 20, waitMs: 8000 },
+  background:  { tasks: [], maxWaiting: 2, waitMs: 2000 },
 };
 let nextStart = 0;
 let nextImport = 0;
@@ -15,9 +17,16 @@ let active = 0;
 let awaitingHints = 0;
 let wake;
 let streak = 0;
+let lastForeground;
 
 function spacingMs() {
   return process.env.IGDB_COORDINATION === 'redis' ? 280 : 310;
+}
+
+// A waiting group can collect more readers during slots already needed by
+// its predecessors. Cap the extra collection time at two local intervals.
+function collectionMs(priority) {
+  return 12 + Math.min(2, lanes[priority].tasks.length) * spacingMs();
 }
 
 function checkPause() {
@@ -33,14 +42,39 @@ function pause(ms) {
   dispatch();
 }
 
+// A 20-title Web import can create both detail reads and follow-up
+// searches. Leave one normal scheduling cycle (five foreground slots and
+// a lower turn) before a queued search would expire behind those opens.
+const foregroundTurns = 5;
+function searchAtRisk(clock) {
+  const gap = spacingMs();
+  const cycleMs = (foregroundTurns + 1) * gap;
+  return lanes.search.tasks.some((task, index) =>
+    clock + (index + 1) * gap + cycleMs >= task.expiresAt);
+}
+
 function nextTask(now) {
-  const search = lanes.interactive.tasks[0];
+  // Alternate game opens and searches so a burst of one cannot fill the
+  // other's queue or take every foreground turn.
+  const search = lanes.search.tasks[0];
+  const detail = lanes.interactive.tasks[0];
+  const foreground = lastForeground === 'search' ? detail || search : search || detail;
   const section = lanes.secondary.tasks[0];
   const batch = lanes.background.tasks[0];
-  if (search && streak < 3) return search;
-  // After three foreground starts, let the oldest eligible lower lane run.
+  // Stop making exceptions after four seconds to leave time for a Web
+  // preview's five-second deadline. Imports keep their lower-lane turn.
+  const clock = performance.now();
+  if (detail && clock - detail.started < 4000) {
+    if (search && !batch && streak < lanes.search.maxWaiting && searchAtRisk(clock)) return search;
+    // Avoid a cascade of expired matches turning into full searches.
+    const sectionTime = (lanes.secondary.tasks.length + 4) * spacingMs();
+    if (!search && !batch && section && clock + sectionTime >= section.expiresAt) return section;
+  }
+  if (foreground && streak < foregroundTurns) return foreground;
+  // With imports waiting, offer a lower turn every six starts (1.86 s
+  // locally), within the short bulk queue's two-second budget.
   if (batch && now >= nextImport && (!section || batch.started < section.started)) return batch;
-  return section || search || batch;
+  return section || foreground || batch;
 }
 
 function dispatch() {
@@ -68,7 +102,12 @@ function dispatch() {
   active++;
   nextStart = now + spacingMs();
   if (batch) nextImport = now + 1000;
-  streak = task.priority === 'interactive' ? streak + 1 : 0;
+  if (task.priority === 'interactive' || task.priority === 'search') {
+    lastForeground = task.priority;
+    streak++;
+  } else {
+    streak = 0;
+  }
   task.finish();
   dispatch();
 }
@@ -104,7 +143,10 @@ async function acquire(priority) {
     const now = Date.now();
     // An idle process starts a fresh burst. Old foreground turns must not
     // give a new import a head start over a newly arrived search.
-    if (!active && now >= nextStart && !Object.values(lanes).some(lane => lane.tasks.length)) streak = 0;
+    if (!active && now >= nextStart && !Object.values(lanes).some(lane => lane.tasks.length)) {
+      streak = 0;
+      lastForeground = undefined;
+    }
     const batch = priority === 'background';
     const earliest = Math.max(now, nextStart, batch ? nextImport : 0);
     const delayMs = earliest - now + tasks.length * (batch ? 1000 : spacingMs());
@@ -138,4 +180,4 @@ async function acquire(priority) {
   }
 }
 
-module.exports = { acquire, confirmGrant, holdForHint, release, pause, checkPause };
+module.exports = { acquire, confirmGrant, holdForHint, release, pause, checkPause, collectionMs };

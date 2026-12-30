@@ -17,11 +17,17 @@ license. The candidate added overview, import metadata, validation, caching
 and scheduling. It kept the original relation namespaces distinct, rejected
 unrelated IDs and fixed Unicode match keys. The corrections below build on
 that work. They preserve the pre-existing documentation assets of each branch.
+The last compatibility pass also compared the pre-pass API at `bc69a17`
+against Web `2637d8a` and the hosted Mobile catalog at `b04aa3c`. The
+client repositories and user database require no changes to keep working.
 
 | Review finding | Change | Regression evidence |
 |---|---|---|
 | A partial screenshot caused a false legacy 404 | `details.js` validates the game separately. A broken expansion fails strict readers without hiding a valid base game. A missing row from a broken batch stays unconfirmed. | `detail-compat.test.js` covers both arrival orders, joins, invalid images, follow-up gallery and missing IDs. |
-| Imports consumed foreground slots | `index.js`, `insights.js`, `details.js`, `request.js` and `queue.js` separate three kinds of work and accept a downgrade-only import header. | `priority.test.js`, `burst.test.js` and `pressure.test.js` cover search at +55 ms, reversed starts, independent retries, details and fairness. |
+| Imports consumed foreground slots | `queue.js` separates searches, game opens, secondary reads and background imports. `igdb.js` reserves capacity for existing apps even while optional requests are running. | `priority.test.js`, `burst.test.js` and `pressure.test.js` cover search at +55 ms, reversed starts, independent retries, details and fairness. |
+| Web poster and Mobile save bursts lost valid games or series | `gameRead.js` groups overlapping cold reads. Match calls from visible posters get secondary turns. Explicit imports stay in the background. | `client-traffic.test.js` and `detail-group.test.js` exercise title fallbacks, reordering, cancellation, ongoing arrivals and partial responses. |
+| Strict validation rejected valid client input | `params.js` accepts Web release prefixes, padded links, pasted text and longer Mobile searches. `index.js` keeps valid neighbors without caching damaged pages. | `client-compat.test.js` and `npm run test:clients`. |
+| New display data could add calls to every save or leak into the library | `display.js` combines opt-in game sections and limits additional waiting after a game is available. The default paths do no extra work. | `display.test.js` covers calls, timing, errors, regional writes, stale races and shared cancellation. The client check compares save records. |
 | Web cached temporary empties for five minutes and Mobile displayed them | The legacy signal remains stable. Separate [Web](integration/web.patch) and [Mobile](integration/mobile.patch) proposals keep results and offer retry. | Both patches contain tests. They require separate client releases. |
 | Three instances lost all searches after one competing reservation | `permit.js` returns a millisecond hint. A foreground request may recheck once within its remaining budget. | `redis-cost.test.js` and `scripts/redis-load.js` check a second denial, pauses, cancellation and six four-process collisions. |
 | Slow Redis could consume quota with no useful traffic | Reject late grants, release the owned lease, back off locally for two seconds and account for uncertain commands. | `admission.test.js`, `limits.test.js`, `redis-cost.test.js` and server command statistics. |
@@ -48,6 +54,17 @@ a private Unix socket without persistence and an HTTP receiver on loopback.
 It does not use another Redis instance. The worker receives fixture settings
 only. CI runs syntax, offline tests and the local Redis check. No real smoke
 or timing comparison runs automatically.
+
+To check the original client calls, use trusted checkouts with their usual
+dependencies installed, including Vue on Web and TypeScript on Mobile. The
+second argument points to Mobile's inner application directory. No patches
+are required. The check runs the client services, Web proxy, share preview,
+importer and Mobile save functions with fixture credentials. It stubs native
+UI modules and captures catalog calls in memory. It never writes a user row.
+
+```sh
+npm run test:clients -- "$WEB_ROOT" "$MOBILE_APP_ROOT"
+```
 
 The default comparison works without Git history and reports omitted
 references. To reproduce the historical comparison, supply the two **trusted**
@@ -81,18 +98,22 @@ npm run compare -- \
    detail entry. Each reader has one nine-second deadline including OAuth,
    all admissions, any retry and the complete response body. The Web proxy
    waits twelve seconds. Each job has its own cap. The final departing reader
-   aborts upstream work. Joining a batch never promotes all 25 games or
-   allocates another provider call.
+   aborts upstream work. Joining a batch never promotes all 25 games.
+   If a batch or overview is locally rejected before sending, a joined
+   legacy caller may make one independent read for its own game. Provider
+   failures, a pause and throttling never trigger this recovery.
 3. On a miss, share one OAuth refresh per process with a ten-second expiry
    margin. A late 401 cannot discard a newer token. Every data retry after
    401 needs fresh admission and a new lease. Normal operation permits one
    such retry. OAuth has its own endpoint. Monitor refreshes and the
    [provider's token limits](https://api-docs.igdb.com/#technical-related-faq).
-4. The queue checks pause, available capacity and earliest start. Each lane
-   allows up to 2,000 ms of waiting. Admission sheds work that cannot fit.
-   A queued search can pass an import. After three interactive starts the
-   oldest eligible lower-priority job gets a turn. Already running work
-   finishes. Background starts are at least one second apart.
+4. The queue checks pause, capacity and earliest start. It alternates
+   searches and opens when both are waiting. After five foreground starts
+   it offers the next slot to an eligible lower lane. With no batch waiting,
+   it can protect a search nearing expiry, or an expiring group of poster
+   matches if there is no queued search. Both exceptions stop once the first
+   waiting detail reaches four seconds. This leaves some time for Web's
+   five-second link preview. Background starts are at least one second apart.
 5. Local mode spaces starts by 310 ms with eight open slots **per process**.
    Multiple processes have no shared guarantee. In Redis mode every attempt
    first checks local spacing and then requests permission from the same
@@ -102,11 +123,12 @@ npm run compare -- \
 6. Redis TIME drives 280 ms spacing, seven active leases and 11 s expiry.
    Four gaps give 120 ms of drift margin. Discard grants taking over 90 ms.
    Enforce a 400 ms limit per Redis REST call. A short occupied slot can
-   yield a staggered hint for an interactive reader with time left. Hints
+   yield a staggered hint for a non-batch reader with time left. Hints
    are spaced by 320 ms plus 2–11 ms of local jitter. They reserve no lease.
    Recheck capacity and shared backoff in a second atomic EVAL. A hint
-   never authorizes a send. No polling on capacity, 429, outages, secondary
-   reads or imports. Cancellation drops the local hold.
+   never authorizes a send. Allow a maximum hint of 1,910 ms and reserve
+   space for the grant. No polling on capacity, 429, outages or background
+   imports. Cancellation drops the local hold.
 7. Recheck local backoff, send the data POST, read or cancel the body and
    release only the owned UUID. A 429 pauses new starts using seconds, an HTTP
    date or exponential backoff from two seconds plus jitter. Release extends
@@ -114,11 +136,18 @@ npm run compare -- \
    circuit. A lost release cannot guarantee global pause propagation.
    No uncoordinated fallback bypasses a configured coordinator.
 
-| Lane | Defaults | Waiting jobs | Jobs including OAuth and active reads |
-|---|---|---:|---:|
-| Interactive | List, search, details, overview | 6 | 14 |
-| Secondary | Gallery, series, similar, insight, single duration | 3 | 5 |
-| Background | Match and all batches, or `X-Gamenote-Work: import` | 2 | 3 |
+| Lane | Defaults | Max wait | Waiting jobs | Slots including OAuth and active reads |
+|---|---|---:|---:|---|
+| Search | List, search | 8 s | 22 | 22 |
+| Interactive | Details, overview | 6 s | 18 | 20 detail + 6 overview |
+| Secondary | Match, gallery, series and optional data | 8 s | 20 | 22 legacy + 5 optional |
+| Background | All three batches or `X-Gamenote-Work: import` | 2 s | 2 | 3 |
+
+These limits cap admission. Actual throughput depends on IGDB and load.
+The nine-second deadline still applies across all stages. Display only asks
+for time after confirming the base game. Subsequent optional reads run
+concurrently when needed, with a 1.5 s cap. A slow section returns a
+partial display. This does not change the default game response.
 
 The downgrade signal is optional. Old clients can issue ordinary searches
 during import. The server cannot distinguish those from a manual search.
@@ -126,6 +155,22 @@ There is no per-user queue on the server. An API key bundled in a client
 is not an account identity.
 
 ## Cache correctness and costs
+
+A single legacy detail or series read starts without a collection delay.
+Overlapping requests of the same kind on one instance can share a query.
+Collect for 12 ms plus at most two already queued start intervals. Bound
+each group to ten games for details, four for nested series or ten for
+relation IDs. Map by ID, never by position. Discard duplicate or unrelated
+provider rows. An omitted ID in a malformed detail group cannot confirm
+absence or evict an older gallery. The final per-game series filter stays
+separate because franchises and collections have independent ID spaces.
+Background calls and overview keep independent admission limits.
+
+Expanded views reuse the regular game and per-section caches. A cold
+`include=display` normally uses one expanded games POST and one time POST.
+When the base needs independent revalidation, is in flight or uses the
+regional cache, up to three can be needed. Combined data never enters the
+regional cache. See the [request table](API.md#requests-freshness-and-errors).
 
 Two L1 caches have independent budgets of 512 and 1,024 entries, each capped
 at 12 MiB of serialized keys and values. JS heap overhead varies. The hard
@@ -156,18 +201,50 @@ use a catalog miss to remove a saved game or overwrite notes or playtime.
 ## Measurements and trade-offs
 
 Local fixtures on Node 22.24.0, Redis 8.0.2 and a simulated IGDB. The
-reviewed branch passed its original 48 tests. The corrected suite adds
-regressions for the above findings. Existing burst assertions now reflect
-a longer foreground window and one fair turn for the first import.
-The duration assertion also verifies the internal background classification.
+originally reviewed branch had 48 tests and the prior candidate had 74.
+All 110 tests in the expanded suite passed independently on Node 22, 24
+and 26 using the API lockfile. No credentials were used for these tests.
 
-A separate comparison of router status and JSON used successful, missing
-and failing data with key, Bearer, unauthenticated and OPTIONS requests.
+The local Vercel Node builder and HTTP helpers ran with fixtures on all
+three versions. Each run compared status and JSON for successful, missing
+and failing data using key, Bearer, unauthenticated and OPTIONS requests.
 All 72 combinations on the six original routes matched main. All 156 on
-13 routes matched the reviewed candidate. Four additional malformed-image
-cases matched main, including a valid legacy game where the reviewed
-candidate returned 404. These samples cover representative requests.
+13 routes matched the prior candidate. Another 52 checks ran in preview
+mode with zero external requests. Separate checks exercised display,
+validation and cache isolation. These are representative comparisons.
 Parameter validation and additive CORS and fallback headers are intentional.
+
+### Existing clients without patches
+
+The in-memory `test:clients` check is repeatable with both source trees.
+A separate run on isolated copies with their original dependency locks
+passed 135 Web tests (app, local SQL fixtures, library, MFA, i18n and
+importers) and 246 Mobile tests (account, cloud games, dates, cache,
+library, local mode and recap). These are Node tests. They do not operate
+a physical device or a deployed Netlify service.
+
+A separate local HTTP replay used the original Netlify handler, importer,
+share helper, Web save projection, hosted Mobile service and Mobile row
+mapper. Each version handled 48 ordinary requests including two expected
+missing details. The normalized results and save payloads matched main.
+The original API made 38 data POSTs, the candidate and this version made
+33. The following burst replay used a 120 ms simulated provider, a cold
+process per workload and untagged calls from the two client revisions.
+
+| Concurrent actions | Pre-pass `bc69a17` | Updated API |
+|---|---|---|
+| 10 visible Web posters and one Mobile search | 5 posters, empty search | 10 posters, useful search |
+| 10 Mobile saves, Web search and share preview | 1 complete, 5 without series, 4 failed, no search result, generic preview | 10 complete, useful search and correct preview |
+| Same saves with three provider steps per series | 1 complete | 10 complete |
+| 20 Web posters plus 20 manual searches split across both apps | 5 posters, 1 useful search | 20 posters, 20 useful searches |
+
+In the last workload 15 match requests returned a marked fallback on the
+updated API. The Web importer recovered by searching for those titles.
+The last manual result arrived in 6.91 s. The poster workload took about
+16 s in total across successive HTTP calls. Together the clients used 51
+data POSTs. A client starting with unknown titles can cost far
+more than an import of known IDs. The replay does not establish a general
+capacity limit. A real outage can still reach the existing client caches.
 
 ### One process and a 20 ms mock provider
 
@@ -180,21 +257,21 @@ without mobile radio, Netlify, Vercel cold starts or production load.
 
 | Screen | Cold data POSTs per scenario | Cold p50 / p95 / p99 | Warm p50 / p95 / p99 | Response bytes per pass |
 |---|---|---|---|---:|
-| Original PR Web | 2 / 3 / 4 | 721 / 1074 / 1074 | 0 / 1 / 1 | 3,084 |
-| Reviewed Web | 2 / 3 / 4 | 643 / 953 / 953 | 1 / 2 / 2 | 3,084 |
-| Fixed Web | 2 / 3 / 4 | 644 / 993 / 993 | 2 / 3 / 3 | 3,084 |
-| Original PR Mobile | 3 / 4 / 5 | 1072 / 1423 / 1423 | 0 / 1 / 1 | 3,084 |
-| Reviewed Mobile | 2 / 3 / 4 | 643 / 953 / 953 | 1 / 1 / 1 | 3,084 |
-| Fixed Mobile | 2 / 3 / 4 | 642 / 954 / 954 | 0 / 1 / 1 | 3,084 |
-| Reviewed overview | 1 | 21 / 23 / 23 | 1 / 3 / 3 | 2,832 |
-| Fixed overview | 1 | 21 / 22 / 22 | 0 / 1 / 1 | 2,832 |
+| Original PR Web | 2 / 3 / 4 | 722 / 1074 / 1074 | 0 / 2 / 2 | 3,084 |
+| Reviewed Web | 2 / 3 / 4 | 643 / 954 / 954 | 1 / 1 / 1 | 3,084 |
+| Updated Web | 2 / 3 / 4 | 643 / 957 / 957 | 1 / 2 / 2 | 3,084 |
+| Original PR Mobile | 3 / 4 / 5 | 1073 / 1427 / 1427 | 0 / 1 / 1 | 3,084 |
+| Reviewed Mobile | 2 / 3 / 4 | 644 / 960 / 960 | 1 / 1 / 1 | 3,084 |
+| Updated Mobile | 2 / 3 / 4 | 647 / 964 / 964 | 1 / 10 / 10 | 3,084 |
+| Reviewed overview | 1 | 22 / 26 / 26 | 0 / 0 / 0 | 2,832 |
+| Updated overview | 1 | 21 / 35 / 35 | 1 / 4 / 4 | 2,832 |
 
 All repeat passes made zero data POSTs. No screen requests were rejected.
 The six cold Mobile screens used 18 data POSTs versus 24 on the original PR.
 This saving already existed in the reviewed candidate. The new work targets
 overload and correctness. A hundred known IDs in four serial metadata batches
 used four data POSTs and 48,848 response bytes. Their p50/p95/p99 were
-1,001/1,002/1,002 ms. Additional matching, series and unknown titles cost extra.
+986/1,027/1,027 ms. Additional matching, series and unknown titles cost extra.
 
 ### Search during imports
 
@@ -207,6 +284,7 @@ confirms the chosen setting. Longer waiting increases successful latency.
 | 800 ms | 3 | 17 | 330 / 640 / 640 |
 | 1,500 ms | 5 | 15 | 640 / 1260 / 1260 |
 | 2,000 ms | 7 | 13 | 950 / 1880 / 1880 |
+| 8,000 ms | 20 | 0 | 2810 / 5600 / 5910 |
 
 For a single search arriving 55 ms after three cold background calls, the
 reviewed candidate succeeded after metadata and failed after match, batch
@@ -220,29 +298,32 @@ foreground work through. The initial burst favors searches over one batch.
 
 | 60 requests | Search successes / fallbacks | Batches / 503 | Data POSTs | Rejected | Search p95 | Batch p95 | Remaining IDs |
 |---|---|---|---:|---:|---:|---:|---:|
-| Reviewed | 3 / 17 | 8 / 32 | 11 | 49 | 656 ms | 1,962 ms | 800 |
-| Fixed | 6 / 14 | 7 / 33 | 13 | 47 | 1,893 ms | 1,026 ms | 825 |
+| Reviewed | 3 / 17 | 8 / 32 | 11 | 49 | 665 ms | 1,968 ms | 800 |
+| Prior candidate | 6 / 14 | 7 / 33 | 13 | 47 | 1,893 ms | 1,026 ms | 825 |
+| Updated | 20 / 0 | 7 / 33 | 27 | 33 | 5,927 ms | 1,583 ms | 825 |
 
 Two accounts started in each burst. Two finished on the reviewed candidate,
-one on the correction. With centrally paced resumption all ten accounts
-finished in both runs. The reviewed run needed 49 further requests in 31.37 s.
-The corrected run needed 47 in 32.37 s. No further rejections or duplicates.
-This experiment assumes a central scheduler and explicit retry of searches.
+one on the updated API. With centrally paced resumption all ten accounts
+finished. The reviewed run needed 49 further requests in about 31 s.
+The updated run needed 33 in about 32 s. No further rejections or duplicates.
+This experiment assumes a central scheduler and explicit retry of searches
+if needed. Each 503 must be honored. A successful search rate alone does
+not describe how long an import takes.
 
 `test/pressure.test.js` separately models ten **independent** accounts with
 one active batch each, their own Retry-After plus deterministic jitter,
 and no replay of rejected searches. The second group starts 60 ms later.
-A cold overview three seconds into the run took 20 ms. Times below are
+A cold overview three seconds into the run took 60 ms. Times below are
 virtual. The 1/5/10 second columns show useful searches / batches.
 
 | Start order | 1 s | 5 s | 10 s | Search p50 / p95 / p99 ms | Fallbacks / batch denials | Last account's first batch | All 1,000 IDs |
 |---|---|---|---|---|---|---:|---:|
-| Search only | 4 / 0 | 7 / 0 | 7 / 0 | 950 / 1880 / 1880 | 13 / 0 | — | — |
-| Search first | 3 / 1 | 6 / 4 | 6 / 9 | 640 / 1880 / 1880 | 14 / 64 | 36.39 s | 40.39 s |
-| Import first | 3 / 1 | 5 / 5 | 5 / 10 | 890 / 1820 / 1820 | 15 / 63 | 35.39 s | 39.39 s |
+| Search only | 4 / 0 | 17 / 0 | 20 / 0 | 2810 / 5600 / 5910 | 0 / 0 | — | — |
+| Search first | 4 / 0 | 14 / 2 | 20 / 6 | 3740 / 6840 / 7460 | 0 / 72 | 36.15 s | 43.15 s |
+| Import first | 3 / 1 | 13 / 3 | 20 / 7 | 3990 / 7090 / 7710 | 0 / 78 | 34.46 s | 42.46 s |
 
 At ten seconds, 3 and 4 accounts had started respectively, one had finished
-and 775 or 750 IDs remained. Both completed all 40 batches with zero missing
+and 850 or 825 IDs remained. Both completed all 40 batches with zero missing
 or duplicate IDs. Foreground protection cannot ensure equal progress per
 account. Retry traffic and the last account's wait still matter.
 
@@ -265,7 +346,12 @@ verified the worker's EVAL, TIME, GET and SET totals.
 | Version | Batches | Useful searches | Search fallbacks | Commands | Commands per useful result |
 |---|---:|---:|---:|---:|---:|
 | Reviewed | 6/6 | 0/18 | 18 | 102 | 17 |
-| Fixed | 6/6 | 18/18 | 0 | 264 | 11 |
+| Updated | 6/6 | 18/18 | 0 | 264 | 11 |
+
+In a separate collision each of Mobile's three reads went to a different
+process and a fourth processed a manual search. All four were useful for
+44 commands in total. The local harness keeps one CLI connection per
+worker to avoid measuring process creation as Redis grant latency.
 
 Each round must produce at least one useful search with no limit breach.
 This is a synchronized local test, without real REST or Internet variance.
@@ -296,7 +382,8 @@ command is counted conservatively as four with an uncertainty flag.
 
 The denial rows for successful traffic assume 45,000 granted data attempts
 plus the stated denials. One overview costs 8 commands when cold and
-uncontended, a three-request screen with 2–4 data reads costs 16–32, and
+uncontended, a default cold display costs 16 with coordination enabled,
+a three-request screen with 2–4 data reads costs 16–32, and
 four metadata batches for 100 known games cost 32. One denial per success
 already exceeds the reserve. Count all other applications, retries, failed
 releases, outbound bytes and the Lua script payload. On overload pause
@@ -329,7 +416,13 @@ Check [Hobby terms](https://vercel.com/legal/terms),
 [IGDB attribution](https://api-docs.igdb.com/#partnership) separately.
 The 24 h ceiling is an engineering choice.
 
-## Client work still to ship
+## Optional client releases
+
+Current requests keep working after the API upgrade. To show duration,
+similar games and engines on a future catalog screen, use the existing
+`/games/:id?include=display` or `/games/:id/overview?include=display`.
+Leave all save and import calls unchanged. See [display contract](API.md#display-a-catalog-game-in-one-client-request).
+Existing fallback proposals below do not enable these new fields.
 
 Neither patch changes a deployed client. Both were applied to isolated
 copies and checked against the named revisions. Use each patch only in its

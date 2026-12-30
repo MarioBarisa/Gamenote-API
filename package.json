@@ -5,6 +5,7 @@
   "description": "DROP-IN RAWG-compatible API backed by IGDB, for the Gamenote project (Vercel serverless).",
   "scripts": {
     "test": "node --require ./test/offline.js --test test/*.test.js",
+    "test:clients": "node scripts/check-clients.js",
     "test:redis": "node scripts/redis-load.js",
     "compare": "node scripts/compare.js",
     "smoke": "node scripts/smoke.js",

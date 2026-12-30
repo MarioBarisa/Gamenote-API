@@ -122,7 +122,9 @@ for (const [index, order] of ['search only', 'search first', 'import first'].ent
       lastFirstBatchMs: index && Math.max(...started.values()), elapsedMs: index && now() }));
     assert.ok(finished && peak <= 8 && active === 0 && peakStarts <= 4);
     assert.equal(searchMs.length + fallbacks, 20);
-    assert.ok(searchMs.length >= 5);
+    assert.equal(searchMs.length, 20);
+    assert.equal(fallbacks, 0);
+    assert.ok(Math.max(...searchMs) <= 8020);
     assert.equal(starts.length, searchMs.length + batchMs.length + Number(Boolean(index)));
     if (index) {
       assert.ok(detailMs <= 2020);

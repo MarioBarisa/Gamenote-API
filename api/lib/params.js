@@ -1,5 +1,15 @@
 const idPattern = /^[1-9]\d{0,9}$/;
 
+// Older Web links can have leading zeros. Keep batch and new detail paths
+// canonical. Never coerce signs, exponents, fractions or unsafe integers.
+function validLegacyId(value) {
+  return /^\d{1,80}$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0;
+}
+
+function queryText(value) {
+  return String(value ?? '').replace(/[\t\r\n]+/g, ' ');
+}
+
 function parseIds(raw) {
   if (typeof raw !== 'string' || raw.length > 274) return null;
   const list = raw.split(',');
@@ -16,7 +26,9 @@ function validDates(raw) {
 const validators = {
   search: text => Boolean(text.trim()),
   title: text => Boolean(text.trim()),
-  year: value => /^\d{4}$/.test(value),
+  // Web sends the first four characters of the stored release date. A
+  // placeholder is not a year, but must not block a title-only migration.
+  year: value => value.length <= 4,
   page: value => /^[1-9]\d{0,6}$/.test(value),
   page_size: value => /^[1-9]\d{0,2}$/.test(value),
   ordering: value => /^-?(metacritic|released|added)$/.test(value),
@@ -35,11 +47,13 @@ function validParams(req, allowed) {
   for (const [name, raw] of Object.entries(req.query || {})) {
     if (name === 'key') continue;
     if (!allowed.includes(name) || !['number', 'string'].includes(typeof raw)) return false;
-    const value = String(raw);
-    if (value.length > (name === 'ids' ? 274 : 250) || /[\x00-\x1f]/.test(value)) return false;
+    const maxLength = name === 'ids' ? 274 : name === 'search' ? 2048 : 250;
+    if (String(raw).length > maxLength) return false;
+    const value = name === 'search' || name === 'title' ? queryText(raw) : String(raw);
+    if (/[\x00-\x1f]/.test(value)) return false;
     if (validators[name] && !validators[name](value)) return false;
   }
   return true;
 }
 
-module.exports = { idPattern, parseIds, validParams };
+module.exports = { idPattern, parseIds, validParams, validLegacyId, queryText };

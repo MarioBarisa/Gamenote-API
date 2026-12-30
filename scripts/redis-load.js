@@ -36,8 +36,11 @@ async function main() {
       let body = '';
       req.on('data', chunk => { body += chunk; });
       req.on('end', () => {
-        const id = Number(/where id = \((\d+)/.exec(body)?.[1]) || 1;
-        const row = { id, name: 'Search result', screenshots: [] };
+        const id = Number(/where id = \(?(\d+)/.exec(body)?.[1]) || 1;
+        const row = { id, name: 'Search result', screenshots: [{ id, image_id: 'pic' + id }] };
+        if (body.includes('franchises.games')) {
+          row.franchises = [{ games: [{ id: id+1, name: 'Sequel' }] }];
+        }
         setTimeout(() => res.end(JSON.stringify([row])), 20);
       });
       return;
@@ -134,7 +137,7 @@ async function main() {
       worker.send({ id });
       const [reply] = await result;
       assert.equal(reply.id, id);
-      assert.equal(reply.status, expected);
+      assert.equal(reply.status, expected, 'Unexpected reply from Redis worker ' + index + ': ' + JSON.stringify(reply));
     }
     const before = starts.length;
     throttle = true;
@@ -186,6 +189,29 @@ async function main() {
     assert.ok(peak <= 7 && active === 0);
     assert.deepEqual(Object.keys(state().active), []);
     console.log({ batches: 6, successes, useful, commands, perUseful: commands / useful });
+
+    // Vercel can send the three GETs for one Mobile save to different
+    // instances. There is then no shared in-process gallery or detail.
+    await sleep(1100);
+    const priorCost = sum();
+    const priorCommands = commandCount();
+    const priorStarts = starts.length;
+    const id = 2000;
+    const path = 'games/' + id;
+    const first = once(server, 'request', { signal: AbortSignal.timeout(3000) });
+    const detail = read(0, id, path);
+    await first;
+    const mobile = await Promise.all([
+      detail, read(1, id, path + '/screenshots'), read(2, id, path + '/game-series'), read(3, id, 'games'),
+    ]);
+    const screenCommands = commandCount() - priorCommands;
+    assert.deepEqual(mobile, [true, true, true, true]);
+    assert.equal(starts.length - priorStarts, 4);
+    assert.equal(sum() - priorCost, screenCommands);
+    assert.ok(screenCommands >= 32 && screenCommands <= 44);
+    assert.deepEqual(Object.keys(state().active), []);
+    for (const t of starts) assert.ok(starts.filter(v => v >= t && v < t+1000).length <= 4);
+    console.log({ mobileAndSearch: mobile, screenCommands });
   } finally {
     for (const worker of workers) if (worker.connected) worker.disconnect();
     server.close();

@@ -124,7 +124,10 @@ async function acquire(batch, expiresAt = 0) {
   if (!mode || mode === 'local') return;
   if (mode !== 'redis' || Date.now() < unavailableUntil) throw unavailable();
   const action = batch ? 'batch' : 'interactive';
-  const budgetMs = Math.max(0, Math.floor(expiresAt - performance.now() - maxGrantMs));
+  // A local backlog must not reserve seconds of shared hints. Allow one
+  // short recheck for a client read, including a parallel Mobile section.
+  const remainingMs = Math.min(2000, expiresAt - performance.now());
+  const budgetMs = Math.max(0, Math.floor(remainingMs - maxGrantMs));
   try {
     return await reserve(action, budgetMs);
   } catch (error) {

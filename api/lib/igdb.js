@@ -3,8 +3,16 @@ const permit = require('./permit');
 const { simulate, fixture } = require('./fixture');
 const queue = require('./queue');
 const pending = new Map();
-const jobs = { interactive: 0, secondary: 0, background: 0 };
-const limits = { interactive: 14, secondary: 5, background: 3 };
+// Admission includes jobs waiting for OAuth. Optional routes share turns
+// with existing clients, but cannot fill a whole lane on their own.
+const pools = {
+  search:      { lane: 'search',      max: 22, active: 0 },
+  interactive: { lane: 'interactive', max: 20, active: 0 },
+  overview:    { lane: 'interactive', max: 6,  active: 0 },
+  secondary:   { lane: 'secondary',   max: 22, active: 0 },
+  optional:    { lane: 'secondary',   max: 5,  active: 0 },
+  background:  { lane: 'background',  max: 3,  active: 0 },
+};
 let tokenCache;
 let refreshing;
 let throttles = 0;
@@ -100,14 +108,22 @@ async function query(endpoint, body, priority, recheck) {
     signal().throwIfAborted();
     queue.checkPause();
     const token = await getToken();
-    const expiresAt = await queue.acquire(priority);
+    let expiresAt;
+    try {
+      expiresAt = await queue.acquire(priority);
+    } catch (error) {
+      // Only a local refusal before the first send may free a joined
+      // foreground reader to request its one game independently.
+      if (batch && attempt === 0 && error.status === 503) error.deferredBeforeSend = true;
+      throw error;
+    }
     let lease;
     let pauseMs = 0;
     try {
       signal().throwIfAborted();
       // A lighter read may have been fulfilled by a queued detail expansion.
       if (recheck?.()) return null;
-      lease = await permit.acquire(batch, priority === 'interactive' ? expiresAt : 0);
+      lease = await permit.acquire(batch, batch ? 0 : expiresAt);
       if (lease) queue.confirmGrant(batch);
       signal().throwIfAborted();
       // Another active response may have started a pause during acquisition.
@@ -138,15 +154,16 @@ async function post(endpoint, body, priority = 'interactive', recheck) {
   const id = key(endpoint, body);
   if (pending.has(id)) mark({ cache: 'shared' });
   else {
-    // Also bound work waiting for OAuth before queue admission.
-    if (jobs[priority] >= limits[priority]) {
+    const pool = pools[priority];
+    if (pool.active >= pool.max) {
       mark({ rejected: true });
-      throw failure(503, 1);
+      const deferredBeforeSend = priority === 'background' || priority === 'overview';
+      throw Object.assign(failure(503, 1), { deferredBeforeSend });
     }
-    jobs[priority]++;
-    pending.set(id, job(() => query(endpoint, body, priority, recheck), () => {
+    pool.active++;
+    pending.set(id, job(() => query(endpoint, body, pool.lane, recheck), () => {
       pending.delete(id);
-      jobs[priority]--;
+      pool.active--;
     }));
   }
   try {

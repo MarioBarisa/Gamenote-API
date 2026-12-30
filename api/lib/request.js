@@ -39,6 +39,19 @@ function untilAbort(promise, stop = signal()) {
   });
 }
 
+// Once the game is available, a slow supplemental read must not hold up the
+// screen for the whole request deadline. Shared jobs keep their other readers.
+async function optionalRead(load) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(failure(504)), 1500);
+  const stop = AbortSignal.any([signal(), controller.signal]);
+  try {
+    return await context.run({ ...context.getStore(), signal: stop }, () => untilAbort(load()));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // A reader can leave without cancelling a sibling. The job owns its timer,
 // so no later reader can extend a stuck request indefinitely.
 function job(load, cleanup) {
@@ -99,4 +112,4 @@ async function observe(req, res, route) {
   }
 }
 
-module.exports = { backgroundRequest, observe, job, signal, untilAbort, mark, add, key, failure };
+module.exports = { backgroundRequest, observe, job, signal, optionalRead, untilAbort, mark, add, key, failure };
